@@ -539,8 +539,23 @@ b64_encode() {
   printf '%s' "${1:-}" | openssl base64 -A 2>/dev/null
 }
 
+# Первая строка mihomo -v. В образах -upx каждый запуск ядра распаковывает его
+# целиком, поэтому ответ лежит в tmpfs и спрашивается заново, только если файл
+# ядра новее (обновление из дашборда).
+core_version() {
+  core_version_cache="$RUNTIME_DIR/core.version"
+  if [ ! -s "$core_version_cache" ] || [ "$(command -v mihomo)" -nt "$core_version_cache" ]; then
+    mihomo -v 2>/dev/null | head -n1 > "$core_version_cache.tmp"
+    # время самого файла ядра: часы роутера до ответа NTP могут отставать
+    touch -r "$(command -v mihomo)" "$core_version_cache.tmp" 2>/dev/null
+    mv "$core_version_cache.tmp" "$core_version_cache" 2>/dev/null
+  fi
+  cat "$core_version_cache" 2>/dev/null
+}
+
+# Имя в первом поле зависит от сборки: «Mihomo» у MetaCubeX, «mihomo-proxy-ros» у нас.
 default_mihomo_user_agent() {
-  version=$(mihomo -v 2>/dev/null | awk 'NR == 1 && $1 == "Mihomo" && $2 == "Meta" { print $3; exit }')
+  version=$(core_version | awk 'NR == 1 && $2 == "Meta" { print $3; exit }')
   [ -n "$version" ] || version=1.19.29
   printf 'clash.meta/%s' "$version"
 }
@@ -2458,7 +2473,7 @@ start_core() {
     valid_number "$core_log_size" || core_log_size=0
     [ "$core_log_size" -le 262144 ] || mv -f "$CORE_LOG" "$CORE_LOG.1"
   fi
-  printf '===== %s · %s · %s =====\n' "$(date +'%Y-%m-%d %H:%M:%S')" "$1" "$(mihomo -v 2>/dev/null | head -n1)" >> "$CORE_LOG"
+  printf '===== %s · %s · %s =====\n' "$(date +'%Y-%m-%d %H:%M:%S')" "$1" "$(core_version)" >> "$CORE_LOG"
   CORE_LOG_PID=
   rm -f "$CORE_FIFO"
   if mkfifo "$CORE_FIFO" 2>/dev/null; then
@@ -2571,7 +2586,7 @@ supervisor() {
       continue
     fi
     case "$ROUTE_MODE" in tproxy|redir-tproxy) ROUTING_ACTIVE=1 ;; esac
-    event_log INFO "$active_id" "starting Mihomo ($(mihomo -v 2>/dev/null | head -n1))"
+    event_log INFO "$active_id" "starting Mihomo ($(core_version))"
     printf '%s:%s\n' "$active_id" "$(file_sha256 "$FINAL")" > "$CORE_RUNNING_HASH.tmp" &&
       mv "$CORE_RUNNING_HASH.tmp" "$CORE_RUNNING_HASH"
     core_restart_key > "$CORE_RUNNING_KEY.tmp" && mv "$CORE_RUNNING_KEY.tmp" "$CORE_RUNNING_KEY"

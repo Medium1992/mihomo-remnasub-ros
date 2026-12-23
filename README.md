@@ -337,6 +337,8 @@ The `latest` tag carries amd64 v3, arm64, armv7 and armv5; separate `amd64v1`, `
 
 **gVisor.** The regular tags carry a core **without gVisor**: it is about 9 MiB smaller, and the container's TUN runs on `stack: mips`. If you need `tun.stack: gvisor` / `mixed` or an outbound Tailscale, take the same tag with a `-gvisor` suffix: `latest-gvisor`, `amd64v1-gvisor`, `amd64v2-gvisor`, `amd64v4-gvisor`, `<version>-gvisor`. Dockerfile arguments and per-architecture details live in [docs/BUILD.md](/docs/BUILD.md).
 
+**Compressed images.** For routers short on storage (hAP ax² and the like) take the same tag with the `-upx` or `-upx-gvisor` suffix: `latest-upx`, `amd64v1-upx`, `<version>-upx`, `latest-upx-gvisor`. The core is packed with UPX and takes about 12 MiB of storage instead of 50 (15–17 on amd64). In exchange it needs more RAM and starts slower, because it unpacks on every launch, config checks included. Update such an image as a whole: a core update from the mihomo dashboard downloads the regular, uncompressed core without gVisor.
+
 ## 💖 Support the project
 
 If this saved you time configuring MikroTik and its scripts:

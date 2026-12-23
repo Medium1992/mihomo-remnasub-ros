@@ -133,7 +133,7 @@ default_mihomo_user_agent() {
     cat "$UA_CACHE"
     return 0
   fi
-  version=$("$MIHOMO_BIN" -v 2>/dev/null | awk 'NR == 1 && $1 == "Mihomo" && $2 == "Meta" { print $3; exit }')
+  version=$("$MIHOMO_BIN" -v 2>/dev/null | awk 'NR == 1 && $2 == "Meta" { print $3; exit }')
   [ -n "$version" ] || version=1.19.29
   if printf 'clash.meta/%s' "$version" > "$UA_CACHE.tmp.$$" 2>/dev/null; then
     mv "$UA_CACHE.tmp.$$" "$UA_CACHE" 2>/dev/null || rm -f "$UA_CACHE.tmp.$$"

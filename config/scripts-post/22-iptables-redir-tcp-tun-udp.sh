@@ -29,7 +29,9 @@ iptables -t nat -A MIHOMO_PREROUTING -d 198.19.0.0/30 -j RETURN
 iptables -t nat -A MIHOMO_PREROUTING -p tcp -j REDIRECT --to-ports $REDIR
 
 # === policy routing: udp -> TUN (table 110); исключения -> main ===
-i=0; while [ $i -lt 50 ]; do ip link show "$TUN" >/dev/null 2>&1 && break; i=$((i+1)); sleep 0.2; done
+# До минуты, пока ядро живо: в образах -upx оно сначала распаковывается, а без
+# TUN entrypoint перезапустит ядро.
+i=0; while [ $i -lt 300 ] && pidof mihomo >/dev/null; do ip link show "$TUN" >/dev/null 2>&1 && break; i=$((i+1)); sleep 0.2; done
 ip link show "$TUN" >/dev/null 2>&1 || { echo "[route] TUN $TUN не появился — проверь listener tun-in"; exit 1; }
 for p in 10000 10001 10002 10003 10004 10005; do ip rule del pref $p 2>/dev/null || true; done
 ip route flush table $RT 2>/dev/null || true

@@ -14,7 +14,9 @@ ARG AMD64VERSION=v3
 # префиксом mihomo-gvisor-linux-*. У upstream MetaCubeX варианта без gVisor
 # нет: его mihomo-linux-* уже с gVisor, поэтому префикс там не меняется.
 ARG MIHOMO_FLAVOR=
-RUN apk add --no-cache curl jq gzip
+# Прямые ссылки, а не api.github.com: там без токена 60 запросов в час на IP, а
+# у раннеров CI он общий.
+RUN apk add --no-cache curl gzip
 
 RUN set -eu; \
     if [ "$MIHOMO_CUSTOM_CORE" = "1" ]; then \
@@ -22,15 +24,13 @@ RUN set -eu; \
     else \
       RELEASE_REPO="$MIHOMO_REPO"; \
     fi; \
-    if [ "$MIHOMO_VERSION" = "latest" ]; then \
-      API="https://api.github.com/repos/${RELEASE_REPO}/releases/latest"; \
-    else \
-      API="https://api.github.com/repos/${RELEASE_REPO}/releases/tags/${MIHOMO_VERSION}"; \
+    REL="https://github.com/${RELEASE_REPO}/releases"; \
+    TAG="$MIHOMO_VERSION"; \
+    if [ "$TAG" = "latest" ]; then \
+      TAG="$(curl -fsS --retry 5 --retry-all-errors --retry-delay 3 -o /dev/null -w '%{redirect_url}' "$REL/latest" | sed -n 's|.*/releases/tag/||p')"; \
     fi; \
-    echo "Using mihomo release repo: ${RELEASE_REPO}"; \
-    REL="$(curl -fsSL "$API")"; \
-    TAG="$(printf '%s' "$REL" | jq -r '.tag_name')"; \
-    [ -n "$TAG" ] && [ "$TAG" != "null" ] || { echo "could not resolve release tag"; exit 1; }; \
+    [ -n "$TAG" ] || { echo "could not resolve release tag"; exit 1; }; \
+    echo "Using mihomo release: ${RELEASE_REPO} ${TAG}"; \
     P="mihomo-linux"; \
     if [ "$MIHOMO_CUSTOM_CORE" = "1" ] && [ -n "$MIHOMO_FLAVOR" ]; then P="mihomo-${MIHOMO_FLAVOR}-linux"; fi; \
     case "$TARGETARCH/$TARGETVARIANT" in \
@@ -40,14 +40,24 @@ RUN set -eu; \
       arm/v5)   asset="${P}-armv5-${TAG}.gz" ;; \
       *)        echo "unsupported target arch: ${TARGETARCH}/${TARGETVARIANT}"; exit 1 ;; \
     esac; \
-    URL="$(printf '%s' "$REL" | jq -r --arg n "$asset" \
-            '.assets[] | select(.name == $n) | .browser_download_url')"; \
-    [ -n "$URL" ] || { echo "asset not found in release ${TAG}: $asset"; exit 1; }; \
+    URL="$REL/download/${TAG}/${asset}"; \
     echo "Downloading: $URL"; \
     mkdir -p /final/usr/local/bin; \
-    curl -fsSL "$URL" -o /tmp/mihomo.gz; \
+    curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 "$URL" -o /tmp/mihomo.gz; \
     gunzip -c /tmp/mihomo.gz > /final/usr/local/bin/mihomo; \
     rm -f /tmp/mihomo.gz
+
+# MIHOMO_UPX=1 — образы с суффиксом -upx: ядро сжато UPX и занимает на диске
+# роутера ~12 МиБ вместо ~50. Взамен оно распаковывается в память при каждом
+# запуске: старт дольше, а распакованный код ядро ОС уже не может вытеснить.
+# Аргумент объявлен здесь, а не наверху, чтобы слои выше брались из кеша.
+ARG MIHOMO_UPX=0
+RUN if [ "$MIHOMO_UPX" = "1" ]; then \
+      apk add --no-cache upx && \
+      chmod +x /final/usr/local/bin/mihomo && \
+      upx --lzma --best -q /final/usr/local/bin/mihomo && \
+      upx -t -q /final/usr/local/bin/mihomo; \
+    fi
 
 RUN mkdir -p /final/etc/mihomo/scripts \
              /final/etc/mihomo/scripts-post \
