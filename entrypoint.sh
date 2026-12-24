@@ -869,6 +869,16 @@ route_post_start() {
   esac
 }
 
+# Маршрут в TUN пропадает вместе с устройством, а оно создаётся заново при
+# перезапуске ядра из дашборда: PID при этом тот же, и supervisor его не видит.
+watch_tun_route() {
+  while sleep 3 && kill -0 "$1" 2>/dev/null; do
+    [ -z "$(ip route show table 110 2>/dev/null)" ] || continue
+    ip route replace default via 100.64.0.1 dev Meta table 110 2>/dev/null &&
+      event_log INFO system "TUN Meta was created anew, the UDP route is restored"
+  done
+}
+
 normalize_response_headers() {
   response_log="$1"
   response_headers="$2"
@@ -2598,7 +2608,10 @@ supervisor() {
       printf '%s\n' "Failed to apply post-start routing rules" > "$ERROR_FILE"
       kill -TERM "$core_pid" 2>/dev/null || true
     else
-      [ "$ROUTE_MODE" = redir-tun ] && ROUTING_ACTIVE=1
+      if [ "$ROUTE_MODE" = redir-tun ]; then
+        ROUTING_ACTIVE=1
+        watch_tun_route "$core_pid" &
+      fi
       if kill -0 "$core_pid" 2>/dev/null; then
         gateway_probe_allow
       fi
