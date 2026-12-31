@@ -34,13 +34,14 @@
 
 1. Add a URL that returns a complete Mihomo YAML profile. Saving a new or changed URL starts a download automatically.
 2. Global Remnawave headers and optional per-profile headers are sent with the request.
-3. The response body is saved even when its YAML is invalid, so the exact provider response remains inspectable.
+3. The response body is shown even when its YAML is invalid, so the exact provider response remains inspectable. A rejected response does not replace the last accepted one: it is kept in RAM, and the working one stays on storage.
 4. Per-profile, managed global, listener, and controller overrides are applied in that order.
 5. The candidate is checked with `mihomo -t` and becomes the runtime YAML only when validation succeeds.
-6. A failed update does not stop a previously valid running configuration.
-7. If a configuration passed validation but the core crashes with it three times in a row within 30 seconds of starting, the previous working one is restored and the crashing one is not installed again by scheduled refreshes. Restarts back off 5, 10, 20, 40, 60 seconds.
+6. A failed update does not stop a previously valid running configuration. The same one is built again after a container restart, and changed settings are applied to it.
+7. If a configuration passed validation but the core crashes with it three times in a row within 30 seconds of starting, the previous working one is restored together with the response it was built from, and the crashing one is not installed again by scheduled refreshes. Restarts back off 5, 10, 20, 40, 60 seconds.
 8. Applying a new configuration does not drop connections when it can be avoided. If the refreshed YAML is byte-for-byte the one the core already runs, nothing happens. Otherwise the container hot-reloads it through the Mihomo API (`PUT /configs`): open connections stay up and unchanged listeners, including the TUN, are kept. A full restart happens only when the change needs one: another subscription selected, the listener mode or the redir/tproxy port changed, or the controller secret changed. It also happens when the hot reload is refused. The events log says which way was taken.
 9. The selected subscription and run/stop state survive container restarts.
+10. When the shared settings change, the active subscription and every one that already has a working YAML are rebuilt. Switching to one that is not rebuilt yet waits for the build. The interception rules use the ports of the configuration the core is started with.
 
 ## ⚡ Quick Docker Start
 
@@ -112,7 +113,7 @@ Each card shows traffic and expiry from `subscription-userinfo`, highlighted thr
 - **Appearance**: dark and light themes, the Graphite, Midnight, Forest and Sepia presets, and a
   custom accent colour. The choice is stored in the container and applies to everyone opening the panel.
 - **Access**: md5crypt generator for `BASIC_AUTH_HASH`.
-- **Backup**: download settings and every subscription as one file, and restore from it.
+- **Backup**: download settings and every subscription as one file, and restore from it. A cut file or an interrupted upload changes nothing, and if the new set cannot be written, the present one stays.
 
 Unsaved settings are marked with a dot on **Save**, and closing the tab with them asks first.
 
@@ -148,9 +149,9 @@ The default `x-hwid` is generated on first start and is unique per installation;
 
 ### Refused access
 
-HTTP `401/403/404/410/451` removes the working configuration after three refusals in a row: a single refusal can also come from a protection layer in front of the panel, so after the first and the second one the working configuration is kept and the request is repeated in five minutes. When there is no working configuration yet, the refusal applies at once. After that the saved YAML is deleted, Mihomo stops and the interception is removed; the subscription keeps being requested at its usual interval, and the first successful response brings it back. Transport errors, timeouts, `5xx` and configurations Mihomo rejects keep the last working version.
+HTTP `401/403/404/410/451` removes the working configuration after three refusals in a row: a single refusal can also come from a protection layer in front of the panel, so after the first and the second one the working configuration is kept and the request is repeated in five minutes. Any other result, `5xx` and network errors included, starts the count again, and so does a change of the URL or the headers. When there is no working configuration yet, the refusal applies at once. After that the saved YAML is deleted, Mihomo stops and the interception is removed; the subscription keeps being requested at its usual interval, and the first successful response brings it back. Transport errors, timeouts, `5xx` and configurations Mihomo rejects keep the last working version.
 
-An expired, disabled or HWID-restricted subscription is removed at once, the same way: Remnawave answers such a request with HTTP 200 but sends the HWID policy headers (`x-hwid-not-supported`, `x-hwid-max-devices-reached`, `x-hwid-limit`) or only placeholder VLESS proxies with an all-zero UUID whose names carry the reason. A configuration with an empty `proxies` list and no `proxy-providers` counts the same. The reason is shown on the subscription card.
+An expired, disabled or HWID-restricted subscription is removed at once, the same way: Remnawave answers such a request with HTTP 200 but sends the HWID policy headers (`x-hwid-not-supported`, `x-hwid-max-devices-reached`, `x-hwid-limit`) or only placeholder VLESS proxies with an all-zero UUID whose names carry the reason. A configuration with an empty `proxies` list and no `proxy-providers` counts the same; a list the container could not read is not taken for an empty one and is left for Mihomo to judge. The reason is shown on the subscription card.
 
 ### Recognized response headers
 
@@ -170,7 +171,7 @@ The final HTTP status line, status code, response size, and fetch time are store
 
 The subscription remains a complete configuration. Only managed sections are changed:
 
-- `redir`, `tproxy`, and `tun` listeners are replaced by the selected local mode; other listener types are preserved;
+- `redir`, `tproxy`, and `tun` listeners are replaced by the selected local mode; other listener types are preserved however the list is written; if it cannot be read, the build fails instead of losing an inbound;
 - top-level `redir-port`, `tproxy-port`, and `tun` are removed;
 - controller/UI keys (`external-controller*`, `external-ui*`, `external-doh-server`, and `secret`) are replaced locally;
 - `find-process-mode`, `log-level`, `ipv6`, `profile.store-selected`, and `profile.store-fake-ip` are managed globally;
@@ -297,6 +298,8 @@ Escape every `$` as `\$` when entering the hash in a RouterOS terminal command.
 └── ui/
 
 /dev/shm/remnasub/
+├── p-*.source.received.yaml
+├── p-*.source.previous.yaml
 ├── p-*.config.yaml
 ├── p-*.config.previous.yaml
 ├── p-*.config.failed.yaml
@@ -311,9 +314,9 @@ Escape every `$` as `\$` when entering the hash in a RouterOS terminal command.
 /dev/shm/web/
 ```
 
-Mount `/etc/mihomo` on persistent storage. A subscription response is downloaded completely into `/dev/shm` first; its persistent `p-*.source.yaml` is replaced only when the content actually changes. An unchanged response skips the large YAML write and updates only the small metadata record. Settings are also compared before replacement, so saving identical values causes no persistent write.
+Mount `/etc/mihomo` on persistent storage. A subscription response is downloaded completely into `/dev/shm` first; its persistent `p-*.source.yaml` is replaced only when the content actually changes and Mihomo accepts it. An unchanged response skips the large YAML write and updates only the small metadata record. Settings are also compared before replacement, so saving identical values causes no persistent write.
 
-`/dev/shm` is reset on restart. Generated YAML, downloads, build files, errors, jobs, statuses, events, network logs, the HTTP server configuration, and the served WebUI copy stay in RAM. The latest subscription response and the selected Mihomo dashboard intentionally remain under `/etc/mihomo` so the container can recover without downloading them again after every restart.
+`/dev/shm` is reset on restart. Generated YAML, downloads, build files, errors, jobs, statuses, events, network logs, the HTTP server configuration, and the served WebUI copy stay in RAM. The latest accepted subscription response and the selected Mihomo dashboard intentionally remain under `/etc/mihomo` so the container can recover without downloading them again after every restart.
 
 Mihomo itself may create `cache.db` and geodata files under `/etc/mihomo` when required by the configuration. `cache.db` backs `profile.store-selected` and `profile.store-fake-ip`, so these writes are intentionally persistent. The container stores selected proxies by default but does not persist fake-ip entries.
 

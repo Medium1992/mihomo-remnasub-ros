@@ -244,6 +244,7 @@ profile_file() {
 
 # state.conf → ST_*
 state_load() {
+  ST_SETTINGS_REV=
   ST_ACTIVE_PROFILE_ID= ST_RUN_ENABLED= ST_GLOBAL_HEADERS_B64= ST_LISTENER_MODE= ST_DEFAULT_HWID=
   ST_REDIR_PORT= ST_TPROXY_PORT= ST_MIHOMO_FIND_PROCESS_MODE= ST_MIHOMO_LOG_LEVEL=
   ST_MIHOMO_IPV6= ST_MIHOMO_STORE_SELECTED= ST_MIHOMO_STORE_FAKE_IP=
@@ -268,6 +269,7 @@ state_load() {
   ST_NETWORK_TCP_FIN_TIMEOUT= ST_NETWORK_TCP_CONGESTION= ST_NETWORK_TCP_BUFFER_MAX=
   conf_load ST_ "$STATE"
   : "${ST_RUN_ENABLED:=0}" "${ST_LISTENER_MODE:=auto}"
+  valid_number "$ST_SETTINGS_REV" || ST_SETTINGS_REV=0
   # Свой x-hwid по умолчанию есть только у установок, сделанных после его
   # появления; у прежних остаётся общий. Значение уходит в JSON голой строкой.
   case "$ST_DEFAULT_HWID" in ''|*[!A-Za-z0-9._-]*) ST_DEFAULT_HWID=RouterOS-Solomon ;; esac
@@ -326,8 +328,9 @@ profile_load() {
   P_LOCAL_LOG_LEVEL= P_LOCAL_IPV6= P_LOCAL_STORE_SELECTED= P_LOCAL_STORE_FAKE_IP=
   P_LOCAL_SNIFFER_MODE= P_LOCAL_MODE= P_SUB_USE_PROVIDER_TITLE= P_SUB_USE_PROVIDER_INTERVAL=
   P_SUB_REFRESH_SECONDS= P_SUB_TIMEOUT_SECONDS= P_SUB_INSECURE_TLS=
-  P_SUB_AGE_KEY_B64=
+  P_SUB_AGE_KEY_B64= P_BUILD_REV=
   conf_load P_ "$1"
+  valid_number "$P_BUILD_REV" || P_BUILD_REV=0
   : "${P_LOCAL_FIND_PROCESS_MODE:=inherit}" "${P_LOCAL_LOG_LEVEL:=inherit}"
   : "${P_LOCAL_IPV6:=inherit}" "${P_LOCAL_STORE_SELECTED:=inherit}"
   : "${P_LOCAL_STORE_FAKE_IP:=inherit}" "${P_LOCAL_SNIFFER_MODE:=inherit}"
@@ -378,6 +381,30 @@ status_load() {
   case "$S_STAGE" in idle|queued|downloading|validating|building|download|ready) ;; *) S_STAGE=idle ;; esac
   case "$S_ACTION" in ''|fetch|rebuild) ;; *) S_ACTION= ;; esac
   case "$S_HTTP_STATUS" in [0-9][0-9][0-9]) ;; *) S_HTTP_STATUS= ;; esac
+}
+
+# Последний ответ провайдера в PROFILE_SOURCE: ещё не принятый или отклонённый
+# лежит в памяти отдельно от рабочего. Код 1 — у подписки нет ни одного.
+profile_source() {
+  PROFILE_SOURCE="$RUNTIME_DIR/$1.source.received.yaml"
+  [ ! -s "$PROFILE_SOURCE" ] || return 0
+  PROFILE_SOURCE="$PROFILES_DIR/$1.source.yaml"
+  [ -s "$PROFILE_SOURCE" ]
+}
+
+# Рабочий конфиг собран из текущих настроек: их версии записаны в его первой
+# строке, см. write_config_stamp в entrypoint.sh. Профиль уже загружен.
+final_is_current() {
+  [ -s "$RUNTIME_DIR/$1.config.yaml" ] && read -r final_stamp < "$RUNTIME_DIR/$1.config.yaml" || return 1
+  case "$final_stamp" in "# remnasub settings=$ST_SETTINGS_REV.$P_BUILD_REV "*) return 0 ;; esac
+  return 1
+}
+
+# Всё, что осталось от удалённого профиля вне его .conf.
+forget_profile_files() {
+  rm -f "$PROFILES_DIR/$1.source.yaml" "$PROFILES_DIR/$1.source.meta" \
+    "$RUNTIME_DIR/$1".*.yaml "$ERRORS_DIR/$1.txt" "$JOBS_DIR/$1.request" \
+    "$STATUS_DIR/$1.conf" "$STATUS_DIR/$1.version" "$STATUS_DIR/$1.denied" "$STATUS_DIR/$1.attempt"
 }
 
 queue_profile_job() {
@@ -444,7 +471,8 @@ if ! valid_profile_id "$ACTIVE_PROFILE_ID" || [ ! -f "$PROFILES_DIR/$ACTIVE_PROF
   ACTIVE_PROFILE_ID=$(first_profile_id 2>/dev/null || true)
 fi
 PROFILE="$PROFILES_DIR/$ACTIVE_PROFILE_ID.conf"
-SOURCE="$PROFILES_DIR/$ACTIVE_PROFILE_ID.source.yaml"
+profile_source "$ACTIVE_PROFILE_ID" || true
+SOURCE="$PROFILE_SOURCE"
 FINAL="$RUNTIME_DIR/$ACTIVE_PROFILE_ID.config.yaml"
 META="$PROFILES_DIR/$ACTIVE_PROFILE_ID.source.meta"
 ERROR_FILE="$ERRORS_DIR/$ACTIVE_PROFILE_ID.txt"
@@ -481,6 +509,8 @@ load_form() {
   # кириллица по 6 байт) легко перерастает 64 КБ вместе с остальной формой.
   [ "${CONTENT_LENGTH:-0}" -le 262144 ] || deny 'Запрос слишком большой (больше 256 КиБ)'
   FORM_BODY=$(head -c "${CONTENT_LENGTH:-0}")
+  # Оборванный запрос сохранил бы профиль без последних полей формы.
+  [ "$(printf '%s' "$FORM_BODY" | wc -c)" -eq "${CONTENT_LENGTH:-0}" ] || deny 'Запрос дошёл не полностью, ничего не изменено'
 }
 
 same_origin_post() {

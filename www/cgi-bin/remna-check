@@ -50,7 +50,7 @@ profile_id=$(form_value profile_id)
 [ -n "$profile_id" ] || profile_id="${ST_ACTIVE_PROFILE_ID:-$ACTIVE_PROFILE_ID}"
 profile_file "$profile_id" >/dev/null || deny 'invalid profile id'
 [ -f "$PROFILES_DIR/$profile_id.conf" ] || deny 'Сначала сохраните подписку'
-[ -s "$PROFILES_DIR/$profile_id.source.yaml" ] || deny 'У подписки ещё нет загруженного YAML, проверять не на чем'
+profile_source "$profile_id" || deny 'У подписки ещё нет загруженного YAML, проверять не на чем'
 
 # Результат в OVERRIDE_TEXT: deny внутри $(...) завершил бы только
 # подоболочку, и текст ошибки уехал бы в оверрайд.

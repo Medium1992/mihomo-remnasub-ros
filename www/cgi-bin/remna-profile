@@ -109,7 +109,8 @@ profiles_json() {
     id=${id%.conf}
     valid_profile_id "$id" || continue
     profile_bundle_load "$id"
-    profile_source="$PROFILES_DIR/$id.source.yaml"
+    profile_source "$id" || true
+    profile_source=$PROFILE_SOURCE
     profile_final="$RUNTIME_DIR/$id.config.yaml"
     profile_error="$ERRORS_DIR/$id.txt"
     source_present=false
@@ -181,7 +182,8 @@ profile_detail_json() (
   view_id="$1"
   profile_file "$view_id" >/dev/null || return 1
   profile_bundle_load "$view_id"
-  view_source="$PROFILES_DIR/$view_id.source.yaml"
+  profile_source "$view_id" || true
+  view_source=$PROFILE_SOURCE
   view_final="$RUNTIME_DIR/$view_id.config.yaml"
   view_error="$ERRORS_DIR/$view_id.txt"
   view_source_present=false
@@ -243,6 +245,7 @@ profile_detail_json() (
 # Общий хвост state.conf: всё, что не меняется ни одной из двух точек записи.
 # Пишется из уже перечитанных под блокировкой ST_*.
 emit_state_tail() {
+  printf 'SETTINGS_REV=%s\n' "$ST_SETTINGS_REV"
   printf 'DEFAULT_HWID=%s\n' "$ST_DEFAULT_HWID"
   printf 'MIHOMO_SNIFFER_QUIC_PORTS_B64=%s\n' "$ST_MIHOMO_SNIFFER_QUIC_PORTS_B64"
   printf 'MIHOMO_MODE=%s\n' "$ST_MIHOMO_MODE"
@@ -331,6 +334,8 @@ write_state() {
 write_container_settings() {
   state_lock
   state_load
+  # Рабочие конфиги, собранные до этой записи, узнаются по прежней версии.
+  [ "$runtime_settings_changed" != true ] || ST_SETTINGS_REV=$((ST_SETTINGS_REV + 1))
   tmp_state="$RUNTIME_DIR/settings.cgi.$$"
   umask 077
   {
@@ -340,6 +345,7 @@ write_container_settings() {
     # Идентификатор установки форма не присылает, его надо перенести как есть:
     # без этой строки x-hwid по умолчанию молча возвращался к общему.
     printf 'DEFAULT_HWID=%s\n' "$ST_DEFAULT_HWID"
+    printf 'SETTINGS_REV=%s\n' "$ST_SETTINGS_REV"
     printf 'GLOBAL_HEADERS_B64=%s\n' "$(b64 "$global_headers")"
     printf 'LISTENER_MODE=%s\n' "$listener_mode"
     printf 'REDIR_PORT=%s\n' "$redir_port"
@@ -555,18 +561,20 @@ case "$action" in
     esac
     write_state "$target_id" "$run_enabled"
     # Ядро перезапускается, только если ему есть что запускать; иначе сначала
-    # собирается конфиг, а supervisor стартует сам, когда тот появится.
+    # собирается конфиг, а supervisor стартует сам, когда тот появится. Конфиг,
+    # собранный до смены настроек, тоже сначала пересобирается: он слушает
+    # прежние порты.
     if [ "$run_enabled" = 0 ]; then
       [ "$action" != stop ] || kill -HUP 1 2>/dev/null || true
-    elif [ -s "$RUNTIME_DIR/$target_id.config.yaml" ]; then
+    elif final_is_current "$target_id"; then
       kill -HUP 1 2>/dev/null || true
-    elif [ -s "$PROFILES_DIR/$target_id.source.yaml" ]; then
+    elif profile_source "$target_id"; then
       queue_profile_job "$target_id" rebuild "runtime start"
     elif [ -n "$P_SUB_URL_B64" ]; then
       queue_profile_job "$target_id" fetch "runtime start"
     fi
-    if [ "$action" = select ] && [ "$run_enabled" = 0 ] && [ ! -s "$RUNTIME_DIR/$target_id.config.yaml" ]; then
-      if [ -s "$PROFILES_DIR/$target_id.source.yaml" ]; then
+    if [ "$action" = select ] && [ "$run_enabled" = 0 ] && ! final_is_current "$target_id"; then
+      if profile_source "$target_id"; then
         queue_profile_job "$target_id" rebuild "profile selected"
       elif [ -n "$P_SUB_URL_B64" ]; then
         queue_profile_job "$target_id" fetch "profile selected"
@@ -644,31 +652,23 @@ case "$action" in
       fi
       write_state "$delete_successor" "$delete_run"
     fi
-    rm -f \
-      "$profile_path" \
-      "$PROFILES_DIR/$target_id.source.yaml" \
-      "$PROFILES_DIR/$target_id.source.meta" \
-      "$ERRORS_DIR/$target_id.txt" \
-      "$RUNTIME_DIR/$target_id.config.yaml" \
-      "$RUNTIME_DIR/$target_id.config.previous.yaml" \
-      "$RUNTIME_DIR/$target_id.config.failed.yaml" \
-      "$JOBS_DIR/$target_id.request" \
-      "$STATUS_DIR/$target_id.conf" \
-      "$STATUS_DIR/$target_id.version" \
-      "$STATUS_DIR/$target_id.denied"
+    rm -f "$profile_path" || deny 'could not delete profile'
+    forget_profile_files "$target_id"
     if [ -n "$delete_successor" ]; then
-      # Ядро держит конфиг удалённой подписки в памяти: перезапуск переводит
-      # его на новую активную, а после последней — останавливает.
-      if [ "$delete_run" = 1 ] || [ -n "$delete_blank" ]; then
-        kill -HUP 1 2>/dev/null || true
-      fi
-      if [ -z "$delete_blank" ] && [ ! -s "$RUNTIME_DIR/$delete_successor.config.yaml" ]; then
-        profile_load "$PROFILES_DIR/$delete_successor.conf"
-        if [ -s "$PROFILES_DIR/$delete_successor.source.yaml" ]; then
+      # Сначала задание, потом сигнал: supervisor увидит, что конфиг новой
+      # активной пересобирается, и не станет запускать прежний.
+      profile_load "$PROFILES_DIR/$delete_successor.conf"
+      if [ -z "$delete_blank" ] && ! final_is_current "$delete_successor"; then
+        if profile_source "$delete_successor"; then
           queue_profile_job "$delete_successor" rebuild "active profile deleted"
         elif [ -n "$P_SUB_URL_B64" ]; then
           queue_profile_job "$delete_successor" fetch "active profile deleted"
         fi
+      fi
+      # Ядро держит конфиг удалённой подписки в памяти: перезапуск переводит
+      # его на новую активную, а после последней — останавливает.
+      if [ "$delete_run" = 1 ] || [ -n "$delete_blank" ]; then
+        kill -HUP 1 2>/dev/null || true
       fi
     fi
     json_headers
@@ -876,9 +876,17 @@ case "$action" in
       panel_update=true
     fi
     active_id="${ST_ACTIVE_PROFILE_ID:-$ACTIVE_PROFILE_ID}"
-    if [ "$runtime_settings_changed" = true ] && [ -s "$PROFILES_DIR/$active_id.source.yaml" ]; then
-      queue_profile_job "$active_id" rebuild "global settings changed"
-      core_rebuild=true
+    # Пересобираются активная подписка и все, у кого уже есть рабочий конфиг:
+    # иначе переключение запустило бы его со старыми портами и правилами.
+    if [ "$runtime_settings_changed" = true ]; then
+      for rebuild_profile in "$PROFILES_DIR"/p-*.conf; do
+        [ -f "$rebuild_profile" ] || continue
+        rebuild_id=${rebuild_profile##*/}
+        rebuild_id=${rebuild_id%.conf}
+        valid_profile_id "$rebuild_id" && profile_source "$rebuild_id" || continue
+        [ "$rebuild_id" = "$active_id" ] || [ -s "$RUNTIME_DIR/$rebuild_id.config.yaml" ] || continue
+        queue_profile_job "$rebuild_id" rebuild "global settings changed" && core_rebuild=true
+      done
     fi
     if [ "$headers_changed" = true ]; then
       for refetch_profile in "$PROFILES_DIR"/p-*.conf; do
@@ -968,6 +976,13 @@ clean_name=$(printf '%s' "$name" | tr -d '\r\n')
 [ "$clean_name" = "$name" ] || deny 'Profile name must be one line'
 [ "${#name}" -le 80 ] || deny 'Profile name is too long'
 
+new_fetch_headers=
+[ "$local_override_enabled" != 1 ] || new_fetch_headers="$(b64 "$headers")"
+new_fetch_signature="$(b64 "$url")|$new_fetch_headers|$timeout|$insecure|$(b64 "$age_key")"
+new_build_signature="$local_override_enabled|$(b64 "$local_override")|$local_mode|$local_find_process_mode|$local_log_level|$local_ipv6|$local_store_selected|$local_store_fake_ip|$local_sniffer_mode"
+build_rev=$P_BUILD_REV
+[ "$old_build_signature" = "$new_build_signature" ] || build_rev=$((build_rev + 1))
+
 tmp="$RUNTIME_DIR/profile.$target_id.$$"
 umask 077
 {
@@ -990,19 +1005,16 @@ umask 077
   printf 'SUB_TIMEOUT_SECONDS=%s\n' "$timeout"
   printf 'SUB_INSECURE_TLS=%s\n' "$insecure"
   printf 'SUB_AGE_KEY_B64=%s\n' "$(b64 "$age_key")"
+  printf 'BUILD_REV=%s\n' "$build_rev"
 } > "$tmp"
 persist_file_if_changed "$tmp" "$target_path" || deny 'could not save profile'
-new_fetch_headers=
-[ "$local_override_enabled" != 1 ] || new_fetch_headers="$(b64 "$headers")"
-new_fetch_signature="$(b64 "$url")|$new_fetch_headers|$timeout|$insecure|$(b64 "$age_key")"
-new_build_signature="$local_override_enabled|$(b64 "$local_override")|$local_mode|$local_find_process_mode|$local_log_level|$local_ipv6|$local_store_selected|$local_store_fake_ip|$local_sniffer_mode"
 queued=false
 queued_action=
-if [ -n "$url" ] && { [ "$old_fetch_signature" != "$new_fetch_signature" ] || [ ! -s "$PROFILES_DIR/$target_id.source.yaml" ]; }; then
+if [ -n "$url" ] && { [ "$old_fetch_signature" != "$new_fetch_signature" ] || ! profile_source "$target_id"; }; then
   queue_profile_job "$target_id" fetch "subscription source settings changed"
   queued=true
   queued_action=fetch
-elif [ "$old_build_signature" != "$new_build_signature" ] && [ -s "$PROFILES_DIR/$target_id.source.yaml" ]; then
+elif [ "$old_build_signature" != "$new_build_signature" ] && profile_source "$target_id"; then
   queue_profile_job "$target_id" rebuild "subscription overrides changed"
   queued=true
   queued_action=rebuild

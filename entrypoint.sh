@@ -38,6 +38,26 @@ BASIC_AUTH="${BASIC_AUTH:-on}"
 BASIC_AUTH_USER="${BASIC_AUTH_USER:-admin}"
 BASIC_AUTH_HASH="${BASIC_AUTH_HASH:-$BASIC_AUTH_HASH_DEFAULT}"
 
+# Восстановление из копии меняет каталог профилей целиком: старый
+# переименовывается в profiles.old, на его место встаёт готовый новый, затем
+# state.conf. Если контейнер выключили посередине, до замены каталога
+# возвращается старый набор, после неё новый доводится до конца.
+finish_interrupted_restore() {
+  if [ -d "$PROFILES_DIR.old" ]; then
+    if [ -d "$PROFILES_DIR" ]; then
+      [ ! -f "$STATE.restore" ] || mv "$STATE.restore" "$STATE" || return 0
+      rm -rf "$PROFILES_DIR.old"
+      log "interrupted backup restore completed"
+    else
+      mv "$PROFILES_DIR.old" "$PROFILES_DIR" || return 0
+      log "interrupted backup restore undone, the previous subscriptions are back"
+    fi
+  fi
+  rm -rf "$PROFILES_DIR.new"
+  rm -f "$STATE.restore"
+}
+finish_interrupted_restore
+
 mkdir -p "$APP_DIR" "$PROFILES_DIR" "$RUNTIME_DIR" "$JOBS_DIR" "$STATUS_DIR" "$ERRORS_DIR" "$CHECKS_DIR"
 
 # Фоновые циклы — подшеллы PID 1, и $$ у них у всех равен 1. Временные файлы
@@ -108,18 +128,36 @@ valid_profile_id() {
   esac
 }
 
+# SOURCE — последний ответ провайдера, принятый Mihomo: он лежит на накопителе,
+# и после перезапуска конфиг собирается из него. RECEIVED — ответ новее, который
+# ещё не принят или отклонён: он живёт в памяти и рабочий не заменяет.
+# SOURCE_PREVIOUS — прошлый принятый, на случай отката.
+set_profile_paths() {
+  PROFILE="$PROFILES_DIR/$1.conf"
+  SOURCE="$PROFILES_DIR/$1.source.yaml"
+  META="$PROFILES_DIR/$1.source.meta"
+  ERROR_FILE="$ERRORS_DIR/$1.txt"
+  RECEIVED="$RUNTIME_DIR/$1.source.received.yaml"
+  SOURCE_PREVIOUS="$RUNTIME_DIR/$1.source.previous.yaml"
+  FINAL="$RUNTIME_DIR/$1.config.yaml"
+  FINAL_PREVIOUS="$RUNTIME_DIR/$1.config.previous.yaml"
+  FINAL_FAILED="$RUNTIME_DIR/$1.config.failed.yaml"
+}
+
+# Всё, что осталось от удалённого профиля вне его .conf. Идентификатор уже
+# проверен, точка после него отделяет p-1 от p-1-1.
+forget_profile_files() {
+  rm -f "$PROFILES_DIR/$1.source.yaml" "$PROFILES_DIR/$1.source.meta" \
+    "$RUNTIME_DIR/$1".*.yaml "$ERRORS_DIR/$1.txt" \
+    "$STATUS_DIR/$1.conf" "$STATUS_DIR/$1.version" "$STATUS_DIR/$1.denied" "$STATUS_DIR/$1.attempt"
+}
+
 set_profile_context() {
   context_profile_id="$1"
   valid_profile_id "$context_profile_id" || return 1
   [ -f "$PROFILES_DIR/$context_profile_id.conf" ] || return 1
   ACTIVE_PROFILE_ID="$context_profile_id"
-  PROFILE="$PROFILES_DIR/$context_profile_id.conf"
-  SOURCE="$PROFILES_DIR/$context_profile_id.source.yaml"
-  META="$PROFILES_DIR/$context_profile_id.source.meta"
-  ERROR_FILE="$ERRORS_DIR/$context_profile_id.txt"
-  FINAL="$RUNTIME_DIR/$context_profile_id.config.yaml"
-  FINAL_PREVIOUS="$RUNTIME_DIR/$context_profile_id.config.previous.yaml"
-  FINAL_FAILED="$RUNTIME_DIR/$context_profile_id.config.failed.yaml"
+  set_profile_paths "$context_profile_id"
 }
 
 event_log() {
@@ -412,6 +450,7 @@ normalize_tcp_tuning() {
 load_state() {
   ACTIVE_PROFILE_ID=
   RUN_ENABLED=0
+  SETTINGS_REV=0
   GLOBAL_HEADERS_B64=
   DEFAULT_HWID=RouterOS-Solomon
   LISTENER_MODE=auto
@@ -444,12 +483,13 @@ load_state() {
     key=${line%%=*}
     value=${line#*=}
     case "$key" in
-      ACTIVE_PROFILE_ID|RUN_ENABLED|GLOBAL_HEADERS_B64|DEFAULT_HWID|GLOBAL_OVERRIDE_B64|MIHOMO_MODE|LISTENER_MODE|REDIR_PORT|TPROXY_PORT|MIHOMO_FIND_PROCESS_MODE|MIHOMO_LOG_LEVEL|MIHOMO_IPV6|MIHOMO_STORE_SELECTED|MIHOMO_STORE_FAKE_IP|MIHOMO_SNIFFER_MODE|MIHOMO_SNIFFER_OVERRIDE|MIHOMO_SNIFFER_ENABLE|MIHOMO_SNIFFER_FORCE_DNS_MAPPING|MIHOMO_SNIFFER_PARSE_PURE_IP|MIHOMO_SNIFFER_OVERRIDE_DESTINATION|MIHOMO_SNIFFER_QUIC_PORTS_B64|MIHOMO_SNIFFER_TLS_PORTS_B64|MIHOMO_SNIFFER_HTTP_PORTS_B64|MIHOMO_SNIFFER_HTTP_OVERRIDE_DESTINATION|MIHOMO_SNIFFER_FORCE_DOMAIN_B64|MIHOMO_SNIFFER_SKIP_DOMAIN_B64|MIHOMO_SNIFFER_SKIP_SRC_ADDRESS_B64|MIHOMO_SNIFFER_SKIP_DST_ADDRESS_B64|EXTERNAL_UI_PRESET|EXTERNAL_UI_URL_B64|EXTERNAL_UI_SECRET_B64|NETWORK_DISABLE_IPV6|NETWORK_QDISC|NETWORK_DISABLE_MULTICAST|NETWORK_CT_ESTABLISHED|NETWORK_CT_SYN_SENT|NETWORK_CT_SYN_RECV|NETWORK_CT_FIN_WAIT|NETWORK_CT_CLOSE_WAIT|NETWORK_CT_LAST_ACK|NETWORK_CT_TIME_WAIT|NETWORK_CT_CLOSE|NETWORK_CT_UNACKNOWLEDGED|NETWORK_CT_UDP_STREAM|INBOUND_STRIP_SOCKS|INBOUND_STRIP_HTTP|INBOUND_STRIP_MIXED|LOCAL_SOCKS_ENABLED|LOCAL_SOCKS_PORT|LOCAL_SOCKS_USER_B64|LOCAL_SOCKS_PASS_B64|LOCAL_HTTP_ENABLED|LOCAL_HTTP_PORT|LOCAL_HTTP_USER_B64|LOCAL_HTTP_PASS_B64|NETWORK_TCP_NOTSENT_LOWAT|NETWORK_TCP_SLOW_START_AFTER_IDLE|NETWORK_TCP_MTU_PROBING|NETWORK_TCP_FIN_TIMEOUT|NETWORK_TCP_CONGESTION|NETWORK_TCP_BUFFER_MAX)
+      ACTIVE_PROFILE_ID|RUN_ENABLED|SETTINGS_REV|GLOBAL_HEADERS_B64|DEFAULT_HWID|GLOBAL_OVERRIDE_B64|MIHOMO_MODE|LISTENER_MODE|REDIR_PORT|TPROXY_PORT|MIHOMO_FIND_PROCESS_MODE|MIHOMO_LOG_LEVEL|MIHOMO_IPV6|MIHOMO_STORE_SELECTED|MIHOMO_STORE_FAKE_IP|MIHOMO_SNIFFER_MODE|MIHOMO_SNIFFER_OVERRIDE|MIHOMO_SNIFFER_ENABLE|MIHOMO_SNIFFER_FORCE_DNS_MAPPING|MIHOMO_SNIFFER_PARSE_PURE_IP|MIHOMO_SNIFFER_OVERRIDE_DESTINATION|MIHOMO_SNIFFER_QUIC_PORTS_B64|MIHOMO_SNIFFER_TLS_PORTS_B64|MIHOMO_SNIFFER_HTTP_PORTS_B64|MIHOMO_SNIFFER_HTTP_OVERRIDE_DESTINATION|MIHOMO_SNIFFER_FORCE_DOMAIN_B64|MIHOMO_SNIFFER_SKIP_DOMAIN_B64|MIHOMO_SNIFFER_SKIP_SRC_ADDRESS_B64|MIHOMO_SNIFFER_SKIP_DST_ADDRESS_B64|EXTERNAL_UI_PRESET|EXTERNAL_UI_URL_B64|EXTERNAL_UI_SECRET_B64|NETWORK_DISABLE_IPV6|NETWORK_QDISC|NETWORK_DISABLE_MULTICAST|NETWORK_CT_ESTABLISHED|NETWORK_CT_SYN_SENT|NETWORK_CT_SYN_RECV|NETWORK_CT_FIN_WAIT|NETWORK_CT_CLOSE_WAIT|NETWORK_CT_LAST_ACK|NETWORK_CT_TIME_WAIT|NETWORK_CT_CLOSE|NETWORK_CT_UNACKNOWLEDGED|NETWORK_CT_UDP_STREAM|INBOUND_STRIP_SOCKS|INBOUND_STRIP_HTTP|INBOUND_STRIP_MIXED|LOCAL_SOCKS_ENABLED|LOCAL_SOCKS_PORT|LOCAL_SOCKS_USER_B64|LOCAL_SOCKS_PASS_B64|LOCAL_HTTP_ENABLED|LOCAL_HTTP_PORT|LOCAL_HTTP_USER_B64|LOCAL_HTTP_PASS_B64|NETWORK_TCP_NOTSENT_LOWAT|NETWORK_TCP_SLOW_START_AFTER_IDLE|NETWORK_TCP_MTU_PROBING|NETWORK_TCP_FIN_TIMEOUT|NETWORK_TCP_CONGESTION|NETWORK_TCP_BUFFER_MAX)
         export "$key=$value"
         ;;
     esac
   done < "$STATE"
   case "$RUN_ENABLED" in 0|1) ;; *) RUN_ENABLED=0 ;; esac
+  valid_number "$SETTINGS_REV" || SETTINGS_REV=0
   case "$DEFAULT_HWID" in ''|*[!A-Za-z0-9._-]*) DEFAULT_HWID=RouterOS-Solomon ;; esac
   [ "${#DEFAULT_HWID}" -le 64 ] || DEFAULT_HWID=RouterOS-Solomon
   case "$NETWORK_DISABLE_IPV6" in 0|1) ;; *) NETWORK_DISABLE_IPV6=1 ;; esac
@@ -491,13 +531,7 @@ load_state() {
   if ! valid_profile_id "$ACTIVE_PROFILE_ID" || [ ! -f "$PROFILES_DIR/$ACTIVE_PROFILE_ID.conf" ]; then
     ACTIVE_PROFILE_ID=$(first_profile_id 2>/dev/null || true)
   fi
-  PROFILE="$PROFILES_DIR/$ACTIVE_PROFILE_ID.conf"
-  SOURCE="$PROFILES_DIR/$ACTIVE_PROFILE_ID.source.yaml"
-  META="$PROFILES_DIR/$ACTIVE_PROFILE_ID.source.meta"
-  ERROR_FILE="$ERRORS_DIR/$ACTIVE_PROFILE_ID.txt"
-  FINAL="$RUNTIME_DIR/$ACTIVE_PROFILE_ID.config.yaml"
-  FINAL_PREVIOUS="$RUNTIME_DIR/$ACTIVE_PROFILE_ID.config.previous.yaml"
-  FINAL_FAILED="$RUNTIME_DIR/$ACTIVE_PROFILE_ID.config.failed.yaml"
+  set_profile_paths "$ACTIVE_PROFILE_ID"
 }
 
 setup_auth() {
@@ -687,6 +721,7 @@ load_profile() {
   SUB_USE_PROVIDER_TITLE=1 SUB_USE_PROVIDER_INTERVAL=1
   SUB_REFRESH_SECONDS=3600 SUB_TIMEOUT_SECONDS=30 SUB_INSECURE_TLS=0
   SUB_AGE_KEY_B64=
+  BUILD_REV=0
   # profile.conf is generated by our CGI and contains only KEY=VALUE lines.
   # Разбор такой же, как в load_state: сохраняем хвостовой '=' base64.
   while IFS= read -r line || [ -n "$line" ]; do
@@ -694,7 +729,7 @@ load_profile() {
     key=${line%%=*}
     value=${line#*=}
     case "$key" in
-      SUB_URL_B64|SUB_HEADERS_B64|LOCAL_OVERRIDE_ENABLED|LOCAL_OVERRIDE_B64|LOCAL_MODE|LOCAL_FIND_PROCESS_MODE|LOCAL_LOG_LEVEL|LOCAL_IPV6|LOCAL_STORE_SELECTED|LOCAL_STORE_FAKE_IP|LOCAL_SNIFFER_MODE|SUB_USE_PROVIDER_TITLE|SUB_USE_PROVIDER_INTERVAL|SUB_REFRESH_SECONDS|SUB_TIMEOUT_SECONDS|SUB_INSECURE_TLS|SUB_AGE_KEY_B64)
+      SUB_URL_B64|SUB_HEADERS_B64|LOCAL_OVERRIDE_ENABLED|LOCAL_OVERRIDE_B64|LOCAL_MODE|LOCAL_FIND_PROCESS_MODE|LOCAL_LOG_LEVEL|LOCAL_IPV6|LOCAL_STORE_SELECTED|LOCAL_STORE_FAKE_IP|LOCAL_SNIFFER_MODE|SUB_USE_PROVIDER_TITLE|SUB_USE_PROVIDER_INTERVAL|SUB_REFRESH_SECONDS|SUB_TIMEOUT_SECONDS|SUB_INSECURE_TLS|SUB_AGE_KEY_B64|BUILD_REV)
         export "$key=$value"
         ;;
     esac
@@ -706,6 +741,7 @@ load_profile() {
 }
 
 normalize_profile_values() {
+  valid_number "$BUILD_REV" || BUILD_REV=0
   case "$LOCAL_MODE" in inherit|source|rule|global|direct) ;; *) LOCAL_MODE=inherit ;; esac
   case "$LOCAL_OVERRIDE_ENABLED:$SUB_USE_PROVIDER_TITLE:$SUB_USE_PROVIDER_INTERVAL" in [01]:[01]:[01]) ;; *) LOCAL_OVERRIDE_ENABLED=0 SUB_USE_PROVIDER_TITLE=1 SUB_USE_PROVIDER_INTERVAL=1 ;; esac
   case "$LOCAL_FIND_PROCESS_MODE" in inherit|off|strict|always) ;; *) LOCAL_FIND_PROCESS_MODE=inherit ;; esac
@@ -741,6 +777,47 @@ resolve_listener_mode() {
     *) ROUTE_MODE=redir-tun ;;
   esac
 }
+
+# Первая строка рабочего конфига говорит, из чего он собран: версии общих
+# настроек и настроек профиля, ответ провайдера, режим и порты перехвата.
+# Правила перехвата ставятся по ней, а не по текущим настройкам: конфиг,
+# собранный до их смены, слушает прежние порты.
+write_config_stamp() {
+  resolve_listener_mode
+  printf '# remnasub settings=%s.%s source=%s mode=%s redir=%s tproxy=%s core=%s\n' \
+    "$SETTINGS_REV" "$BUILD_REV" "$(file_sha256 "$1" | cut -c1-16)" "$ROUTE_MODE" "$REDIR_PORT" "$TPROXY_PORT" \
+    "$(printf '%s|%s|%s|%s' "$ROUTE_MODE" "$REDIR_PORT" "$TPROXY_PORT" "$EXTERNAL_UI_SECRET_B64" |
+      { sha256sum 2>/dev/null || openssl dgst -sha256 -r 2>/dev/null; } | cut -c1-16)"
+}
+
+read_config_stamp() {
+  STAMP_SETTINGS= STAMP_SOURCE= STAMP_MODE= STAMP_REDIR= STAMP_TPROXY= STAMP_CORE=
+  [ -s "$1" ] && read -r stamp_line < "$1" || return 1
+  case "$stamp_line" in '# remnasub settings='*) ;; *) return 1 ;; esac
+  for stamp_item in ${stamp_line#??remnasub }; do
+    case "$stamp_item" in
+      settings=*) STAMP_SETTINGS=${stamp_item#*=} ;;
+      source=*) STAMP_SOURCE=${stamp_item#*=} ;;
+      mode=*) STAMP_MODE=${stamp_item#*=} ;;
+      redir=*) STAMP_REDIR=${stamp_item#*=} ;;
+      tproxy=*) STAMP_TPROXY=${stamp_item#*=} ;;
+      core=*) STAMP_CORE=${stamp_item#*=} ;;
+    esac
+  done
+}
+
+# Рабочий конфиг собран из текущих настроек. Состояние и профиль загружены.
+final_is_current() {
+  read_config_stamp "$FINAL" && [ "$STAMP_SETTINGS" = "$SETTINGS_REV.$BUILD_REV" ]
+}
+
+use_final_route() {
+  resolve_listener_mode
+  read_config_stamp "$FINAL" || return 0
+  ROUTE_MODE=$STAMP_MODE REDIR_PORT=$STAMP_REDIR TPROXY_PORT=$STAMP_TPROXY
+}
+
+have_source() { [ -s "$RECEIVED" ] || [ -s "$SOURCE" ]; }
 
 resolve_network_interface() {
   default_iface=$(ip -4 route show default 2>/dev/null | awk '
@@ -969,109 +1046,234 @@ decode_provider_text() {
   printf '%s' "$provider_text" | tr -d '\r\n' | head -c 2048
 }
 
+# Элементы списка верхнего уровня (proxies, listeners) в одном виде, как бы
+# они ни были записаны: блоком с любым отступом, строкой [{...}, {...}] или
+# вперемешку. Каждый элемент начинается с «  - », остальные его строки сдвинуты
+# на столько же; {...} разворачивается в строки «ключ: значение».
+# Код возврата отличает пустой список от непонятого: 0 — разобран до конца,
+# 3 — запись не распознана, 4 — ключа нет, 5 — файл кончился сразу за ключом.
+section_items() {
+  awk -v key="$2" '
+    function fail() { bad = 1; exit }
+    function is_top(line) { return line ~ /^[^][:space:]#{},[-][^:]*:/ }
+    function is_end(line) { return line ~ /^(---|\.\.\.)([[:space:]]|$)/ }
+    function blank(line) { return line ~ /^[[:space:]]*(#|$)/ }
+    function field(   k, v) {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", cur)
+      if (cur == "") return
+      k = cur; v = ""
+      if (match(cur, /^"([^"\\]|\\.)*"[[:space:]]*:/) || match(cur, /^\047[^\047]*\047[[:space:]]*:/)) {
+        k = substr(cur, 1, RLENGTH - 1)
+        v = substr(cur, RLENGTH + 1)
+        if (k ~ /^["\047][A-Za-z0-9_-]+["\047][[:space:]]*$/) gsub(/["\047[:space:]]/, "", k)
+      } else if (match(cur, /:([[:space:]]|$)/)) {
+        k = substr(cur, 1, RSTART - 1)
+        v = substr(cur, RSTART + 1)
+      }
+      sub(/^[[:space:]]+/, "", v)
+      print (fields++ ? "    " : "  - ") k ":" (v == "" ? "" : " " v)
+      cur = ""
+    }
+    function flow_open(level) { base = level; depth = 0; stack = cur = acc = quote = ""; esc = inmap = closed = 0; flow = 1 }
+    # Строка flow-записи: base 1 — весь список [...], base 0 — один {...}.
+    function feed(line,   n, i, t, tok) {
+      sub(/^[[:space:]]+/, "", line)
+      if (esc) { sub(/\\$/, "", cur); esc = 0 }
+      else if (cur != "") { cur = cur " "; if (quote == "") acc = acc " " }
+      gsub(/[][{},"\047#\\]/, "\n&\n", line)
+      n = split(line, tok, "\n")
+      for (i = 1; i <= n; i++) {
+        t = tok[i]
+        if (t == "") continue
+        if (closed) {
+          if (t ~ /^[[:space:]]+$/) continue
+          if (t == "#") return
+          fail()
+        }
+        if (quote != "") {
+          cur = cur t
+          if (esc) esc = 0
+          else if (quote == "\"" && t == "\\") esc = 1
+          else if (t == quote) { quote = ""; acc = t }
+          continue
+        }
+        if (t == "#" && (acc == "" || acc ~ /[[:space:]]$/)) return
+        if (t == "\"" || t == "\047") {
+          # Кавычка открывает строку только в начале значения; две одинарные
+          # подряд внутри строки — это одна кавычка, строка продолжается.
+          if (acc ~ /^[[:space:]]*$/ || acc ~ /:[[:space:]]+$/ || acc ~ /^["\047][[:space:]]*:$/ || (t == "\047" && acc == t)) quote = t
+          else acc = acc t
+          cur = cur t
+          continue
+        }
+        if (t == "[" || t == "{") {
+          if (depth == base && !inmap && t == "{" && cur ~ /^[[:space:]]*$/) { inmap = 1; fields = 0; cur = "" }
+          else if (depth >= base) cur = cur t
+          stack = stack t; depth++; acc = ""
+          continue
+        }
+        if (t == "]" || t == "}") {
+          if (depth < 1 || substr(stack, depth, 1) != (t == "]" ? "[" : "{")) fail()
+          stack = substr(stack, 1, --depth)
+          acc = ""
+          if (depth == base && inmap) { field(); if (!fields) print "  - {}"; inmap = 0; cur = ""; done = 1 }
+          else if (depth < base) raw()
+          else cur = cur t
+          if (depth == 0) closed = 1
+          continue
+        }
+        if (t == ",") {
+          acc = ""
+          if (inmap && depth == base + 1) field()
+          else if (!inmap && depth == base) raw()
+          else cur = cur t
+          continue
+        }
+        cur = cur t
+        acc = acc t
+      }
+    }
+    function raw() {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", cur)
+      if (cur != "" && done) fail()
+      if (cur != "") print "  - " cur
+      cur = ""; done = 0
+    }
+    BEGIN { state = "seek" }
+    { sub(/\r$/, "") }
+    state == "seek" {
+      if (index($0, key) != 1) next
+      rest = substr($0, length(key) + 1)
+      if (rest !~ /^[[:space:]]*:([[:space:]]|$)/) next
+      sub(/^[[:space:]]*:[[:space:]]*/, "", rest)
+      while (rest ~ /^[&!]/) if (!sub(/^[&!][^[:space:]]*[[:space:]]+/, "", rest)) rest = ""
+      state = "value"
+      if (blank(rest)) next
+      if (rest ~ /^\[/) { state = "flow"; flow_open(1); feed(rest) }
+      else if (rest ~ /^(~|null|Null|NULL)[[:space:]]*(#.*)?$/) state = "none"
+      else fail()
+      next
+    }
+    state == "flow" && !closed { feed($0); next }
+    is_end($0) { ended = 1; exit }
+    state != "block" && blank($0) { next }
+    is_top($0) { ended = 1; exit }
+    state == "value" && /^[[:space:]]*\[/ { state = "flow"; flow_open(1); feed($0); next }
+    state == "value" && /^ *-([[:space:]]|$)/ { state = "block"; match($0, /^ */); item_indent = RLENGTH; flow = 0 }
+    state != "block" { fail() }
+    {
+      if (flow && !closed) { feed($0); next }
+      if (blank($0)) {
+        if (!flow) { line = substr($0, item_indent + 1); sub(/[[:space:]]+$/, "", line); print (line == "" ? "" : "  " line) }
+        next
+      }
+      if (/^ *\t/) fail()
+      match($0, /^ */)
+      if (RLENGTH == item_indent && substr($0, item_indent + 1) ~ /^-([[:space:]]|$)/) {
+        line = substr($0, item_indent + 2)
+        flow = 0
+        if (line ~ /^[[:space:]]*\{/) { flow_open(0); feed(line); next }
+      } else if (RLENGTH <= item_indent || flow) fail()
+      print "  " substr($0, item_indent + 1)
+    }
+    END {
+      if (bad || (state == "flow" && !closed) || (state == "block" && flow && !closed)) exit 3
+      if (state == "seek") exit 4
+      if (state == "value" && !ended) exit 5
+    }
+  ' "$1"
+}
+
+# Общая часть awk-программ, читающих элементы после section_items: item_start —
+# начался новый элемент, item_key/item_value — его собственный ключ в этой
+# строке (вложенные ключи сюда не попадают).
+AWK_ITEM_LINE='
+  function scalar(value) {
+    if (value ~ /^"/) { sub(/^"/, "", value); sub(/".*$/, "", value) }
+    else if (value ~ /^\047/) { sub(/^\047/, "", value); sub(/\047.*$/, "", value) }
+    else { sub(/[[:space:]]+#.*$/, "", value); sub(/^#.*$/, "", value); sub(/[[:space:]]+$/, "", value) }
+    return value
+  }
+  function item_line(line,   body) {
+    item_start = 0
+    item_key = item_value = ""
+    if (line ~ /^  -([[:space:]]|$)/) {
+      item_start = 1
+      match(line, /^  -[[:space:]]*/)
+      item_column = RLENGTH
+      body = substr(line, RLENGTH + 1)
+      if (body == "" || body ~ /^#/) { item_column = -1; return }
+    } else {
+      if (line ~ /^[[:space:]]*(#|$)/) return
+      match(line, /^ */)
+      if (item_column < 0) item_column = RLENGTH
+      if (RLENGTH != item_column) return
+      body = substr(line, RLENGTH + 1)
+    }
+    if (!match(body, /^["\047]?[A-Za-z0-9_-]+["\047]?[[:space:]]*:([[:space:]]+|$)/)) return
+    item_key = substr(body, 1, RLENGTH)
+    gsub(/["\047:[:space:]]/, "", item_key)
+    item_value = scalar(substr(body, RLENGTH + 1))
+  }
+'
+
 # Разбор списка proxies: заглушки VLESS с нулевым UUID (так Remnawave отдаёт
 # истёкшую, отключённую или ограниченную по HWID подписку, а в имени прокси
-# пишет причину), общее число прокси и наличие proxy-providers.
+# пишет причину), общее число прокси и наличие proxy-providers. Пустым список
+# считается, только если он действительно пуст: SOURCE_PROXIES_KNOWN=0 значит,
+# что запись не разобрана, и делать выводы об отзыве по ней нельзя.
 inspect_source_vless_state() {
   inspect_file="${1:-$SOURCE}"
+  source_items_file="$RUNTIME_DIR/source-items.$SELF_PID.txt"
   source_state_file="$RUNTIME_DIR/source-vless-state.$SELF_PID.txt"
   source_summary_file="$RUNTIME_DIR/source-summary.$SELF_PID.txt"
   SOURCE_ZERO_VLESS_COUNT=0
   SOURCE_ZERO_VLESS_ENTRIES=
   SOURCE_PROXY_COUNT=0
-  SOURCE_HAS_PROXIES_KEY=0
+  SOURCE_PROXIES_KNOWN=0
   SOURCE_HAS_PROVIDERS=0
-  : > "$source_summary_file"
-  awk -v summary="$source_summary_file" '
-    function trim(value) {
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
-      gsub(/^"|"$/, "", value)
-      gsub(/^\047|\047$/, "", value)
-      return value
-    }
-    function indent(line, copy) {
-      copy=line
-      sub(/[^ ].*$/, "", copy)
-      return length(copy)
-    }
-    function field(line, key, value, pattern) {
-      pattern="(^|[,{[:space:]])" key "[[:space:]]*:"
-      if (!match(line, pattern)) return ""
-      value=substr(line, RSTART + RLENGTH)
-      sub(/^[[:space:]]+/, "", value)
-      if (substr(value, 1, 1) == "\"") {
-        value=substr(value, 2)
-        sub(/\".*/, "", value)
-      } else if (substr(value, 1, 1) == "\047") {
-        value=substr(value, 2)
-        sub(/\047.*/, "", value)
-      } else {
-        sub(/[},].*$/, "", value)
-      }
-      return trim(value)
-    }
-    function zero_uuid(value, compact) {
-      compact=tolower(trim(value))
+  ! section_items "$inspect_file" proxies > "$source_items_file" 2>/dev/null || SOURCE_PROXIES_KNOWN=1
+  awk -v summary="$source_summary_file" "$AWK_ITEM_LINE"'
+    function flush(compact) {
+      if (!have_item) return
+      total++
+      compact = tolower(uuid)
       gsub(/-/, "", compact)
-      return length(compact) == 32 && compact ~ /^0+$/
-    }
-    function flush(label) {
-      if (proxy_type != "" || proxy_name != "") total++
-      if (tolower(proxy_type) == "vless" && zero_uuid(proxy_uuid)) {
-        label=proxy_name
-        if (label == "") label="VLESS #" (found + 1)
-        print label
+      if (tolower(type) == "vless" && length(compact) == 32 && compact ~ /^0+$/) {
         found++
+        print (name == "" ? "VLESS #" found : name)
       }
-      proxy_name=proxy_type=proxy_uuid=""
+      name = type = uuid = ""
     }
-    /^[^[:space:]#-][^:]*:/ {
-      in_providers=0
-      if ($0 ~ /^proxies[[:space:]]*:/) {
-        flush()
-        in_proxies=1
-        has_proxies=1
-        item_indent=-1
-        next
-      }
-      if (in_proxies) {
-        flush()
-        in_proxies=0
-      }
-      if ($0 ~ /^proxy-providers[[:space:]]*:/) {
-        inline=$0
-        sub(/^proxy-providers[[:space:]]*:[[:space:]]*/, "", inline)
-        sub(/[[:space:]]*#.*$/, "", inline)
-        if (inline != "" && inline != "{}") providers=1
-        in_providers=1
-        next
-      }
+    {
+      item_line($0)
+      if (item_start) { flush(); have_item = 1 }
+      if (item_key == "name") name = item_value
+      else if (item_key == "type") type = item_value
+      else if (item_key == "uuid") uuid = item_value
     }
-    in_providers && $0 !~ /^[[:space:]]*(#|$)/ { providers=1 }
-    in_proxies {
-      line=$0
-      if (line ~ /^[[:space:]]*-[[:space:]]*/) {
-        current_indent=indent(line)
-        if (item_indent < 0) item_indent=current_indent
-        if (current_indent == item_indent) flush()
-      }
-      value=field(line, "name"); if (value != "") proxy_name=value
-      value=field(line, "type"); if (value != "") proxy_type=value
-      value=field(line, "uuid"); if (value != "") proxy_uuid=value
+    END { flush(); print (total + 0) > summary }
+  ' "$source_items_file" > "$source_state_file" 2>/dev/null || SOURCE_PROXIES_KNOWN=0
+  if awk '
+    /^[^][:space:]#{},[-][^:]*:/ {
+      in_providers = 0
+      if ($0 !~ /^proxy-providers[[:space:]]*:/) next
+      in_providers = 1
+      sub(/^[^:]*:[[:space:]]*/, "")
+      sub(/[[:space:]]*#.*$/, "")
+      sub(/[[:space:]]+$/, "")
+      if ($0 != "" && $0 != "{}" && $0 != "~" && $0 != "null") { found = 1; exit }
+      next
     }
-    END {
-      if (in_proxies) flush()
-      print (total + 0), (has_proxies + 0), (providers + 0) > summary
-    }
-  ' "$inspect_file" > "$source_state_file" 2>/dev/null || : > "$source_state_file"
+    in_providers && $0 !~ /^[[:space:]]*(#|$)/ { found = 1; exit }
+    END { exit !found }
+  ' "$inspect_file" 2>/dev/null; then SOURCE_HAS_PROVIDERS=1; fi
   SOURCE_ZERO_VLESS_COUNT=$(wc -l < "$source_state_file" | tr -d ' ')
   case "$SOURCE_ZERO_VLESS_COUNT" in ''|*[!0-9]*) SOURCE_ZERO_VLESS_COUNT=0 ;; esac
   SOURCE_ZERO_VLESS_ENTRIES=$(head -n 100 "$source_state_file")
-  read -r SOURCE_PROXY_COUNT SOURCE_HAS_PROXIES_KEY SOURCE_HAS_PROVIDERS < "$source_summary_file" 2>/dev/null || true
+  read -r SOURCE_PROXY_COUNT < "$source_summary_file" 2>/dev/null || SOURCE_PROXIES_KNOWN=0
   valid_number "$SOURCE_PROXY_COUNT" || SOURCE_PROXY_COUNT=0
-  case "$SOURCE_HAS_PROXIES_KEY" in 1) ;; *) SOURCE_HAS_PROXIES_KEY=0 ;; esac
-  case "$SOURCE_HAS_PROVIDERS" in 1) ;; *) SOURCE_HAS_PROVIDERS=0 ;; esac
-  rm -f "$source_state_file" "$source_summary_file"
+  rm -f "$source_items_file" "$source_state_file" "$source_summary_file"
 }
 
 write_source_meta() {
@@ -1254,6 +1456,9 @@ EOF
   FETCH_HTTP_TRACE=$(response_status_trace "$response_log")
   FETCH_HTTP_CODE=$(response_status_code "$FETCH_HTTP_LINE")
   fetch_denied_file="$STATUS_DIR/$ACTIVE_PROFILE_ID.denied"
+  # Отказы считаются для одного и того же запроса: другой URL или другие
+  # заголовки начинают счёт заново.
+  fetch_denied_request=$(printf '%s|%s' "$url" "$headers" | { sha256sum 2>/dev/null || openssl dgst -sha256 -r 2>/dev/null; } | cut -c1-16)
   if [ "$wget_rc" -ne 0 ]; then
     fetch_partial=0
     [ ! -f "$tmp" ] || fetch_partial=$(wc -c < "$tmp")
@@ -1269,19 +1474,16 @@ EOF
         # конфигурацию снимаем только после третьего отказа подряд; повторы
         # при этом идут раз в пять минут, а не по интервалу обновления. Если
         # рабочей конфигурации ещё нет, беречь нечего — отказ действует сразу.
-        fetch_denied=$(cat "$fetch_denied_file" 2>/dev/null || printf 0)
-        valid_number "$fetch_denied" || fetch_denied=0
+        fetch_denied=0 fetch_denied_seen=
+        [ ! -f "$fetch_denied_file" ] || read -r fetch_denied fetch_denied_seen < "$fetch_denied_file" 2>/dev/null || true
+        valid_number "$fetch_denied" && [ "$fetch_denied_seen" = "$fetch_denied_request" ] || fetch_denied=0
         fetch_denied=$((fetch_denied + 1))
-        printf '%s\n' "$fetch_denied" > "$fetch_denied_file" 2>/dev/null || true
+        printf '%s %s\n' "$fetch_denied" "$fetch_denied_request" > "$fetch_denied_file" 2>/dev/null || true
         # Рабочий конфиг живёт в /dev/shm и после перезапуска контейнера
-        # появляется не сразу, поэтому годным считается и проверенный ранее
-        # сохранённый YAML.
+        # появляется не сразу, поэтому годным считается и сохранённый YAML:
+        # на накопитель попадает только принятый.
         fetch_working=0
-        if [ -s "$FINAL" ]; then
-          fetch_working=1
-        elif [ -s "$SOURCE" ] && conf_get "$META" configuration_valid && [ "$CONF_VALUE" = 1 ]; then
-          fetch_working=1
-        fi
+        if [ -s "$FINAL" ] || [ -s "$SOURCE" ]; then fetch_working=1; fi
         if [ "$fetch_denied" -lt 3 ] && [ "$fetch_working" = 1 ]; then
           FETCH_ERROR="Subscription access denied (HTTP $FETCH_HTTP_CODE), refusal $fetch_denied of 3 in a row; the working configuration is kept until the third one"
         else
@@ -1289,6 +1491,9 @@ EOF
           FETCH_REVOKED=denied
         fi
         ;;
+      # Любой другой исход прерывает серию: отозвать доступ должны три
+      # отказа подряд, а не три за всё время.
+      *) rm -f "$fetch_denied_file" ;;
     esac
     rm -f "$tmp" "$response_log" "$response_headers"
     return 1
@@ -1312,16 +1517,22 @@ EOF
   # Remnawave, одни заглушки VLESS с нулевым UUID (истёкшая или отключённая
   # подписка) или конфиг без единого прокси. Старые credentials в этом случае
   # работать не должны, поэтому конфигурация снимается сразу, без повторов.
-  # YAML без ключа proxies сюда не относится: это не конфиг Mihomo, его
-  # отклонит mihomo -t и останется прежняя рабочая версия.
+  # YAML без ключа proxies и запись, которую разобрать не удалось, сюда не
+  # относятся: их судит mihomo -t, а прежняя рабочая версия остаётся.
   fetch_restriction=
-  fetch_hwid_policy="$(response_header_value "$response_headers" x-hwid-not-supported)$(response_header_value "$response_headers" x-hwid-max-devices-reached)$(response_header_value "$response_headers" x-hwid-limit)"
+  fetch_hwid_policy=
+  for fetch_hwid_header in x-hwid-not-supported x-hwid-max-devices-reached x-hwid-limit; do
+    fetch_hwid_value=$(response_header_value "$response_headers" "$fetch_hwid_header")
+    case "$fetch_hwid_value" in ''|0|[Ff]alse) ;; *) fetch_hwid_policy=1 ;; esac
+  done
   if [ -n "$fetch_hwid_policy" ]; then
     fetch_restriction=${SOURCE_ZERO_VLESS_ENTRIES:-Subscription access is restricted by HWID policy}
+  elif [ "$SOURCE_PROXIES_KNOWN" = 0 ]; then
+    :
   elif [ "$SOURCE_HAS_PROVIDERS" = 0 ] && [ "$SOURCE_ZERO_VLESS_COUNT" -gt 0 ] &&
        [ "$SOURCE_PROXY_COUNT" -le "$SOURCE_ZERO_VLESS_COUNT" ]; then
     fetch_restriction=$SOURCE_ZERO_VLESS_ENTRIES
-  elif [ "$SOURCE_HAS_PROVIDERS" = 0 ] && [ "$SOURCE_HAS_PROXIES_KEY" = 1 ] && [ "$SOURCE_PROXY_COUNT" = 0 ]; then
+  elif [ "$SOURCE_HAS_PROVIDERS" = 0 ] && [ "$SOURCE_PROXY_COUNT" = 0 ]; then
     fetch_restriction='Subscription contains no proxies'
   fi
   if [ -n "$fetch_restriction" ]; then
@@ -1336,12 +1547,20 @@ EOF
     FETCH_REVOKED=restricted
     return 1
   fi
-  if ! persist_file_if_changed "$tmp" "$SOURCE"; then
-    rm -f "$response_headers"
-    FETCH_ERROR="Subscription response could not be saved"
-    return 1
+  # Рабочий YAML на накопителе заменит только принятый Mihomo ответ, см.
+  # build_profile_config. Пока он ждёт проверки в памяти.
+  if [ -s "$SOURCE" ] && cmp -s "$tmp" "$SOURCE"; then
+    rm -f "$tmp" "$RECEIVED"
+  elif [ -s "$RECEIVED" ] && cmp -s "$tmp" "$RECEIVED"; then
+    rm -f "$tmp"
+  else
+    FETCH_SOURCE_CHANGED=1
+    mv "$tmp" "$RECEIVED" || {
+      rm -f "$tmp" "$response_headers"
+      FETCH_ERROR="Subscription response could not be saved"
+      return 1
+    }
   fi
-  FETCH_SOURCE_CHANGED=$PERSIST_CHANGED
   if ! write_source_meta "$response_headers" "$FETCH_HTTP_CODE" "$FETCH_HTTP_LINE"; then
     rm -f "$response_headers"
     FETCH_ERROR="Subscription metadata could not be saved"
@@ -1352,82 +1571,29 @@ EOF
 }
 
 extract_preserved_listeners() {
-  listeners_input="$1"
   # Флаги вырезания приходят в awk отдельно: типы socks, http и mixed —
   # это то же самое, что top-level socks-port, port и mixed-port, только
   # записанное в listeners, и выключать их надо в обоих местах сразу.
-  awk -v strip_socks="$INBOUND_STRIP_SOCKS" -v strip_http="$INBOUND_STRIP_HTTP" -v strip_mixed="$INBOUND_STRIP_MIXED" '
-    function is_top(line) { return line ~ /^[^[:space:]#-][^:]*:/ }
-    function indent(line, copy) {
-      copy = line
-      sub(/[^ ].*$/, "", copy)
-      return length(copy)
-    }
-    function trim(value) {
-      gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
-      gsub(/^"|"$/, "", value)
-      gsub(/^\047|\047$/, "", value)
-      return tolower(value)
-    }
-    function type_from_line(line, value, start) {
-      value = line
-      sub(/^[[:space:]]*/, "", value)
-      sub(/^-[[:space:]]*/, "", value)
-      if (value ~ /^type[[:space:]]*:/) {
-        sub(/^type[[:space:]]*:[[:space:]]*/, "", value)
-        sub(/[[:space:]]*(#.*)?$/, "", value)
-        return trim(value)
-      }
-      if (value ~ /^\{/) {
-        start = match(value, /(^|,)[[:space:]]*type[[:space:]]*:[[:space:]]*/)
-        if (start) {
-          value = substr(value, RSTART + RLENGTH)
-          sub(/[,}#].*$/, "", value)
-          return trim(value)
-        }
-      }
-      return ""
-    }
-    function dropped(type) {
+  awk -v strip_socks="$INBOUND_STRIP_SOCKS" -v strip_http="$INBOUND_STRIP_HTTP" -v strip_mixed="$INBOUND_STRIP_MIXED" "$AWK_ITEM_LINE"'
+    function dropped() {
       if (type == "redir" || type == "tproxy" || type == "tun") return 1
       if (type == "socks" && strip_socks == 1) return 1
       if (type == "http" && strip_http == 1) return 1
       if (type == "mixed" && strip_mixed == 1) return 1
       return 0
     }
-    function flush(type) {
-      if (!have_item) return
-      type = item_type
-      if (!dropped(type)) printf "%s", item
-      item = ""
-      item_type = ""
-      have_item = 0
+    function flush() {
+      if (item != "" && !dropped()) printf "%s", item
+      item = type = ""
     }
-    BEGIN { in_listeners = 0 }
     {
-      if (!in_listeners) {
-        if ($0 ~ /^listeners:[[:space:]]*(#.*)?$/) in_listeners = 1
-        next
-      }
-      if (is_top($0)) {
-        flush()
-        exit
-      }
-      if ($0 ~ /^[[:space:]]*-[[:space:]]*/) {
-        flush()
-        have_item = 1
-        item = $0 ORS
-        item_indent = indent($0)
-        item_type = type_from_line($0)
-        next
-      }
-      if (have_item) {
-        item = item $0 ORS
-        if (item_type == "" && indent($0) == item_indent + 2) item_type = type_from_line($0)
-      }
+      item_line($0)
+      if (item_start) flush()
+      if (item_key == "type") type = tolower(item_value)
+      item = item $0 ORS
     }
     END { flush() }
-  ' "$listeners_input"
+  ' "$1"
 }
 
 # Свой SOCKS/HTTP-вход. Пустой список users выключает авторизацию явно:
@@ -1466,8 +1632,16 @@ write_listeners_overlay() {
   [ "$REDIR_PORT" -ge 1 ] && [ "$REDIR_PORT" -le 65535 ] || return 1
   [ "$TPROXY_PORT" -ge 1 ] && [ "$TPROXY_PORT" -le 65535 ] || return 1
   [ "$ROUTE_MODE" != redir-tproxy ] || [ "$REDIR_PORT" != "$TPROXY_PORT" ] || return 1
+  listeners_items="$RUNTIME_DIR/listeners-items.$SELF_PID.txt"
+  listeners_rc=0
+  section_items "$listeners_input" listeners > "$listeners_items" || listeners_rc=$?
+  case "$listeners_rc" in
+    0|4|5) ;;
+    *) rm -f "$listeners_items"; return 2 ;;
+  esac
   echo 'listeners:'
-  extract_preserved_listeners "$listeners_input"
+  extract_preserved_listeners "$listeners_items"
+  rm -f "$listeners_items"
   case "$ROUTE_MODE" in
     tproxy)
       cat <<EOF
@@ -1725,7 +1899,7 @@ replace_top_level_block() {
   # относятся к следующему ключу, поэтому они придерживаются в буфере и
   # возвращаются, если дальше действительно начинается top-level ключ.
   awk -v key="$rtlb_key" '
-    function is_top(line) { return line ~ /^[^[:space:]#-][^:]*:/ }
+    function is_top(line) { return line ~ /^[^][:space:]#{},[-][^:]*:/ }
     $0 ~ "^" key ":[[:space:]]*" { skip=1; held=0; next }
     skip && /^[[:space:]]*(#|$)/ { held++; hold[held]=$0; next }
     skip && is_top($0) { for (i = 1; i <= held; i++) print hold[i]; held=0; skip=0 }
@@ -1752,7 +1926,7 @@ is_merge_key() {
 merge_top_level_block() {
   mtlb_input="$1" mtlb_output="$2" mtlb_target="$3" mtlb_op="$4" mtlb_children="$5"
   awk -v key="$mtlb_target" -v op="$mtlb_op" -v children="$mtlb_children" '
-    function is_top(line) { return line ~ /^[^[:space:]#-][^:]*:/ }
+    function is_top(line) { return line ~ /^[^][:space:]#{},[-][^:]*:/ }
     function indent(line, copy) { copy = line; sub(/[^ ].*$/, "", copy); return length(copy) }
     function content(line) { return line !~ /^[[:space:]]*(#|$)/ }
     function emit_children(target_indent,   i, line, pad) {
@@ -1822,7 +1996,7 @@ apply_top_level_override() {
         [ "$atlo_pass" = replace ] || continue
       fi
       awk -v key="$atlo_key" -v body="$atlo_pass" '
-        function is_top(line) { return line ~ /^[^[:space:]#-][^:]*:/ }
+        function is_top(line) { return line ~ /^[^][:space:]#{},[-][^:]*:/ }
         $0 ~ "^" key ":([[:space:]]|$)" { copy=1; if (body != "merge") print; next }
         copy && is_top($0) { exit }
         copy { print }
@@ -1863,7 +2037,7 @@ remove_top_level_keys() {
 # 80 занят веб-панелью, 9090 — контроллером.
 find_port_conflict() {
   awk '
-    function is_top(line) { return line ~ /^[^[:space:]#-][^:]*:/ }
+    function is_top(line) { return line ~ /^[^][:space:]#{},[-][^:]*:/ }
     function clean(value) {
       sub(/[[:space:]]*#.*$/, "", value)
       gsub(/^[[:space:]"\047]+|[[:space:]"\047]+$/, "", value)
@@ -1927,11 +2101,13 @@ build_fail() {
   return 1
 }
 
+# Собирает и ставит рабочий конфиг из файла $1.
 build_final_config() {
+  build_source="$1"
   BUILD_VALIDATION=
   BUILD_ERROR=
   BUILD_UNCHANGED=0
-  [ -s "$SOURCE" ] || {
+  [ -s "$build_source" ] || {
     BUILD_ERROR="No downloaded subscription"
     [ "${BUILD_DRY_RUN:-0}" = 1 ] || printf '%s\n' "$BUILD_ERROR" > "$ERROR_FILE"
     return 1
@@ -1962,10 +2138,16 @@ build_final_config() {
   # Глобальный оверрайд накладывается первым, локальный поверх него: у
   # профиля должна быть возможность отменить общее правило.
   global_config="$build_prefix.global.yaml"
-  apply_top_level_override "$SOURCE" "$global_config" "$global_override" || { build_fail "Общий YAML: $ATLO_ERROR"; return 1; }
+  apply_top_level_override "$build_source" "$global_config" "$global_override" || { build_fail "Общий YAML: $ATLO_ERROR"; return 1; }
   apply_top_level_override "$global_config" "$local_config" "$local_override" || { build_fail "Локальный YAML: $ATLO_ERROR"; return 1; }
   apply_top_level_override "$local_config" "$managed_config" "$managed_overlay"
-  write_listeners_overlay "$managed_config" > "$overlay" || { build_fail "Listener settings are invalid"; return 1; }
+  overlay_rc=0
+  write_listeners_overlay "$managed_config" > "$overlay" || overlay_rc=$?
+  case "$overlay_rc" in
+    0) ;;
+    2) build_fail "Секцию listeners не удалось разобрать: запишите её списком, по элементу «- name: ...» на вход"; return 1 ;;
+    *) build_fail "Listener settings are invalid"; return 1 ;;
+  esac
   replace_top_level_block "$managed_config" "$listeners_config" listeners "$overlay"
   # Входы живут в конфиге дважды: верхнеуровневыми ключами и записями в
   # listeners. Вырезать надо оба места, иначе выключённый в панели SOCKS
@@ -2000,6 +2182,10 @@ build_final_config() {
     rm -f "$build_prefix".*
     return 0
   fi
+  { write_config_stamp "$build_source"; cat "$candidate"; } > "$candidate.stamped" && mv "$candidate.stamped" "$candidate" || {
+    build_fail "Проверенную конфигурацию не удалось сохранить"
+    return 1
+  }
   # Конфиг, который уже не запустился и был откачен, повторно не ставится:
   # иначе каждое плановое обновление снова роняло бы ядро.
   if [ -s "$FINAL_FAILED" ] && cmp -s "$candidate" "$FINAL_FAILED"; then
@@ -2027,6 +2213,50 @@ build_final_config() {
   rm -f "$build_prefix".*
   rm -f "$ERROR_FILE"
   return 0
+}
+
+# Принятый ответ становится рабочим и на накопителе. Прошлый остаётся в памяти
+# до следующего: если ядро с новым не живёт, откат вернёт и его.
+store_accepted_source() {
+  if [ -s "$SOURCE" ]; then
+    cp "$SOURCE" "$SOURCE_PREVIOUS" 2>/dev/null || rm -f "$SOURCE_PREVIOUS"
+  fi
+  store_tmp="$SOURCE.tmp.$SELF_PID"
+  if cp "$RECEIVED" "$store_tmp" && cmp -s "$RECEIVED" "$store_tmp"; then
+    chmod 600 "$store_tmp" 2>/dev/null || true
+    if mv "$store_tmp" "$SOURCE"; then
+      rm -f "$RECEIVED"
+      return 0
+    fi
+  fi
+  rm -f "$store_tmp"
+  return 1
+}
+
+# Сборка задания. Первым пробуется последний ответ. Если Mihomo его отклонил,
+# а настройки с прошлой сборки поменялись, они применяются к последнему
+# принятому: иначе плохой ответ провайдера не давал бы сохранить ни порт, ни
+# правило. Карточка в этом случае всё равно показывает, что ответ отклонён.
+build_profile_config() {
+  if [ ! -s "$RECEIVED" ]; then
+    build_final_config "$SOURCE"
+    return
+  fi
+  if build_final_config "$RECEIVED"; then
+    if ! store_accepted_source; then
+      event_log ERROR "$ACTIVE_PROFILE_ID" "the accepted response could not be saved to storage; after a restart the previous one will be used"
+      printf '%s\n' "Подписка применена, но не сохранилась на накопитель: после перезапуска контейнера будет использована прежняя" > "$ERROR_FILE"
+    fi
+    return 0
+  fi
+  [ -s "$SOURCE" ] && ! final_is_current || return 1
+  rejected_error=$BUILD_ERROR rejected_validation=$BUILD_VALIDATION
+  if build_final_config "$SOURCE"; then
+    event_log INFO "$ACTIVE_PROFILE_ID" "current settings applied to the last accepted response"
+  fi
+  BUILD_VALIDATION=$rejected_validation
+  build_fail "$rejected_error" "$rejected_validation"
+  return 1
 }
 
 MIHOMO_PID=
@@ -2101,7 +2331,9 @@ run_check_job() {
   write_check_result "$check_result" running
   FINAL="$check_yaml"
   BUILD_DRY_RUN=1
-  if build_final_config; then
+  check_source="$SOURCE"
+  [ ! -s "$RECEIVED" ] || check_source="$RECEIVED"
+  if build_final_config "$check_source"; then
     write_check_result "$check_result" ok "Конфигурация принята Mihomo" "$BUILD_VALIDATION"
   else
     rm -f "$check_yaml"
@@ -2132,9 +2364,7 @@ core_runs_final() {
 # обрыва уже открытых соединений. Ключ хранится хешем: в нём secret.
 CORE_RUNNING_KEY="$RUNTIME_DIR/core.running.key"
 core_restart_key() {
-  resolve_listener_mode
-  printf '%s|%s|%s|%s|%s' "$ACTIVE_PROFILE_ID" "$ROUTE_MODE" "$REDIR_PORT" "$TPROXY_PORT" "$EXTERNAL_UI_SECRET_B64" |
-    { sha256sum 2>/dev/null || openssl dgst -sha256 -r 2>/dev/null; } | cut -c1-64
+  read_config_stamp "$FINAL" && printf '%s|%s\n' "$ACTIVE_PROFILE_ID" "$STAMP_CORE"
 }
 core_can_reload() {
   [ -s "$FINAL" ] && [ -s "$CORE_RUNNING_HASH" ] && [ -s "$CORE_RUNNING_KEY" ] || return 1
@@ -2196,10 +2426,36 @@ core_soft_reload() {
 revoke_profile_runtime() {
   revoke_id="$1"
   revoke_reason="$2"
-  rm -f "$PROFILES_DIR/$revoke_id.source.yaml" \
-    "$RUNTIME_DIR/$revoke_id.config.yaml" "$RUNTIME_DIR/$revoke_id.config.previous.yaml" \
-    "$RUNTIME_DIR/$revoke_id.config.failed.yaml"
+  rm -f "$PROFILES_DIR/$revoke_id.source.yaml" "$RUNTIME_DIR/$revoke_id".*.yaml
   [ ! -f "$META" ] || update_source_meta_validation 0 "$revoke_reason"
+}
+
+# Переводит ядро на установленный конфиг активной подписки.
+apply_active_config() {
+  job_id="$1"
+  load_state
+  [ "$RUN_ENABLED" = 1 ] && [ "$ACTIVE_PROFILE_ID" = "$job_id" ] || return 0
+  if [ -f "$JOBS_DIR/$job_id.request" ]; then
+    event_log INFO "$job_id" "newer profile update is queued; delaying Mihomo switch"
+  elif core_runs_final; then
+    # Перезапуск рвёт все соединения через роутер, поэтому ядро, которое
+    # уже работает ровно на этом конфиге, не трогаем: иначе каждое
+    # плановое обновление с тем же ответом роняло бы трафик.
+    event_log INFO "$job_id" "Mihomo already runs this configuration; left running"
+  elif core_can_reload; then
+    event_log INFO "$job_id" "applying the configuration to the running Mihomo without restart"
+    if core_soft_reload; then
+      printf '%s:%s\n' "$job_id" "$(file_sha256 "$FINAL")" > "$CORE_RUNNING_HASH.tmp.$SELF_PID" &&
+        mv "$CORE_RUNNING_HASH.tmp.$SELF_PID" "$CORE_RUNNING_HASH"
+      event_log INFO "$job_id" "configuration reloaded in Mihomo; open connections kept"
+    else
+      event_log ERROR "$job_id" "Mihomo hot reload failed: $CORE_RELOAD_ERROR; requesting Mihomo restart"
+      kill -HUP 1 2>/dev/null || true
+    fi
+  else
+    event_log INFO "$job_id" "requesting Mihomo restart with validated configuration"
+    kill -HUP 1 2>/dev/null || true
+  fi
 }
 
 process_profile_job() {
@@ -2216,8 +2472,13 @@ process_profile_job() {
   if [ "$job_action" = fetch ]; then
     write_profile_status "$job_id" running downloading fetch "$job_started" 0 "" "" 0 "Downloading subscription" ""
     event_log INFO "$job_id" "subscription download started"
-    if ! fetch_source; then
-      job_finished=$(date +%s)
+    fetch_rc=0
+    fetch_source || fetch_rc=$?
+    job_finished=$(date +%s)
+    # Время попытки хранится отдельно от статуса: следом может пройти
+    # пересборка, и без него таймер повторял бы неудачную загрузку сразу.
+    printf '%s\n' "$job_finished" > "$STATUS_DIR/$job_id.attempt"
+    if [ "$fetch_rc" -ne 0 ]; then
       if [ "$FETCH_REVOKED" = denied ]; then
         revoke_profile_runtime "$job_id" "Subscription access denied by the provider"
         job_error_title="Провайдер отказал в доступе к подписке, рабочая конфигурация снята"
@@ -2239,24 +2500,27 @@ process_profile_job() {
           event_log INFO "$job_id" "stopping Mihomo: the subscription was revoked"
           kill -HUP 1 2>/dev/null || true
         fi
+      elif have_source && ! final_is_current; then
+        # Пересборка по новым настройкам могла слиться с этой загрузкой.
+        queue_profile_job_runtime "$job_id" rebuild "settings changed"
       fi
       return 0
     fi
     current_http="$FETCH_HTTP_CODE"
     current_http_line="$FETCH_HTTP_LINE"
     current_bytes="$FETCH_BYTES"
-    write_profile_status "$job_id" running validating fetch "$job_started" 0 "$current_http" "$current_http_line" "$current_bytes" "Response saved; validating configuration" ""
+    write_profile_status "$job_id" running validating fetch "$job_started" 0 "$current_http" "$current_http_line" "$current_bytes" "Response received; validating configuration" ""
     if [ "$FETCH_SOURCE_CHANGED" = 1 ]; then
-      event_log INFO "$job_id" "download completed${FETCH_HTTP_TRACE:+: $FETCH_HTTP_TRACE}; $current_bytes bytes, sha256 ${FETCH_SHA256:-?}; saved response changed"
+      event_log INFO "$job_id" "download completed${FETCH_HTTP_TRACE:+: $FETCH_HTTP_TRACE}; $current_bytes bytes, sha256 ${FETCH_SHA256:-?}; response changed"
     else
-      event_log INFO "$job_id" "download completed${FETCH_HTTP_TRACE:+: $FETCH_HTTP_TRACE}; $current_bytes bytes, sha256 ${FETCH_SHA256:-?}; response unchanged, flash write skipped"
+      event_log INFO "$job_id" "download completed${FETCH_HTTP_TRACE:+: $FETCH_HTTP_TRACE}; $current_bytes bytes, sha256 ${FETCH_SHA256:-?}; response unchanged"
     fi
   else
     write_profile_status "$job_id" running building rebuild "$job_started" 0 "$current_http" "$current_http_line" "$current_bytes" "Building configuration from saved YAML" ""
     event_log INFO "$job_id" "configuration rebuild started"
   fi
 
-  if build_final_config; then
+  if build_profile_config; then
     job_finished=$(date +%s)
     write_profile_status "$job_id" ready ready "$job_action" "$job_started" "$job_finished" "$current_http" "$current_http_line" "$current_bytes" "Configuration accepted by Mihomo" "$BUILD_VALIDATION"
     if [ "${BUILD_UNCHANGED:-0}" = 1 ]; then
@@ -2264,36 +2528,20 @@ process_profile_job() {
     else
       event_log INFO "$job_id" "configuration accepted and installed"
     fi
-    load_state
-    if [ "$RUN_ENABLED" = 1 ] && [ "$ACTIVE_PROFILE_ID" = "$job_id" ]; then
-      if [ -f "$JOBS_DIR/$job_id.request" ]; then
-        event_log INFO "$job_id" "newer profile update is queued; delaying Mihomo switch"
-      elif core_runs_final; then
-        # Перезапуск рвёт все соединения через роутер, поэтому ядро, которое
-        # уже работает ровно на этом конфиге, не трогаем: иначе каждое
-        # плановое обновление с тем же ответом роняло бы трафик.
-        event_log INFO "$job_id" "Mihomo already runs this configuration; left running"
-      elif core_can_reload; then
-        event_log INFO "$job_id" "applying the configuration to the running Mihomo without restart"
-        if core_soft_reload; then
-          printf '%s:%s\n' "$job_id" "$(file_sha256 "$FINAL")" > "$CORE_RUNNING_HASH.tmp.$SELF_PID" &&
-            mv "$CORE_RUNNING_HASH.tmp.$SELF_PID" "$CORE_RUNNING_HASH"
-          event_log INFO "$job_id" "configuration reloaded in Mihomo; open connections kept"
-        else
-          event_log ERROR "$job_id" "Mihomo hot reload failed: $CORE_RELOAD_ERROR; requesting Mihomo restart"
-          kill -HUP 1 2>/dev/null || true
-        fi
-      else
-        event_log INFO "$job_id" "requesting Mihomo restart with validated configuration"
-        kill -HUP 1 2>/dev/null || true
-      fi
-    fi
+    apply_active_config "$job_id"
   else
     job_finished=$(date +%s)
     job_message="$BUILD_ERROR"
     [ -n "$job_message" ] || job_message="Configuration validation failed"
     write_profile_status "$job_id" error validation "$job_action" "$job_started" "$job_finished" "$current_http" "$current_http_line" "$current_bytes" "$job_message" "$BUILD_VALIDATION"
-    event_log ERROR "$job_id" "$job_message; previous working configuration was kept"
+    if [ -s "$FINAL" ]; then
+      event_log ERROR "$job_id" "$job_message; previous working configuration was kept"
+      # Выбрана другая подписка или применились новые настройки: ядро
+      # переходит на то, что для неё есть, а не остаётся на чужом конфиге.
+      [ ! -s "$CORE_RUNNING_HASH" ] || core_runs_final || apply_active_config "$job_id"
+    else
+      event_log ERROR "$job_id" "$job_message"
+    fi
   fi
 }
 
@@ -2315,7 +2563,8 @@ requeue_interrupted_jobs() {
     conf_get "$stalled_status" ACTION || true
     stalled_action=$CONF_VALUE
     case "$stalled_action" in fetch|rebuild) ;; *) stalled_action=rebuild ;; esac
-    [ "$stalled_action" = fetch ] || [ -s "$PROFILES_DIR/$stalled_id.source.yaml" ] || stalled_action=fetch
+    set_profile_context "$stalled_id"
+    [ "$stalled_action" = fetch ] || have_source || stalled_action=fetch
     if queue_profile_job_runtime "$stalled_id" "$stalled_action" "interrupted job"; then
       event_log INFO "$stalled_id" "interrupted $stalled_action job queued again"
     else
@@ -2334,7 +2583,9 @@ subscription_worker() {
       job_found=1
       run_check_job "$check_request"
     done
-    for job_request in "$JOBS_DIR"/p-*.request; do
+    # Активная подписка первой: после смены общих настроек в очереди все.
+    conf_get "$STATE" ACTIVE_PROFILE_ID || true
+    for job_request in "$JOBS_DIR/$CONF_VALUE.request" "$JOBS_DIR"/p-*.request; do
       [ -f "$job_request" ] || continue
       job_found=1
       job_id=${job_request##*/}
@@ -2350,9 +2601,7 @@ subscription_worker() {
       # Профиль могли удалить, пока шла загрузка: всё, что задание успело
       # записать, иначе осталось бы на флешке сиротами.
       if [ ! -f "$PROFILES_DIR/$job_id.conf" ]; then
-        rm -f "$PROFILES_DIR/$job_id.source.yaml" "$PROFILES_DIR/$job_id.source.meta" \
-          "$RUNTIME_DIR/$job_id.config.yaml" "$RUNTIME_DIR/$job_id.config.previous.yaml" "$RUNTIME_DIR/$job_id.config.failed.yaml" \
-          "$ERRORS_DIR/$job_id.txt" "$STATUS_DIR/$job_id.conf" "$STATUS_DIR/$job_id.version" "$STATUS_DIR/$job_id.denied"
+        forget_profile_files "$job_id"
       fi
     done
     [ "$job_found" = 1 ] && sleep 1 || sleep 2
@@ -2425,33 +2674,27 @@ refresh_timer() {
       timer_status="$STATUS_DIR/$timer_id.conf"
       conf_get "$timer_status" STATE || true
       case "$CONF_VALUE" in queued|running) continue ;; esac
-      conf_get "$timer_status" ACTION || true
-      timer_action=$CONF_VALUE
-      conf_get "$timer_status" FINISHED_EPOCH || true
-      timer_finished=$CONF_VALUE
-      valid_number "$timer_finished" || timer_finished=0
+      timer_attempt=0
+      [ ! -f "$STATUS_DIR/$timer_id.attempt" ] || read -r timer_attempt < "$STATUS_DIR/$timer_id.attempt" 2>/dev/null || true
+      valid_number "$timer_attempt" || timer_attempt=0
       effective_refresh_seconds
       # Провайдер отказал, но рабочая конфигурация пока оставлена:
       # перепроверяем быстро, чтобы отозванная подписка не жила ещё
       # несколько интервалов.
       timer_denied=
-      [ ! -f "$STATUS_DIR/$timer_id.denied" ] || read -r timer_denied < "$STATUS_DIR/$timer_id.denied" 2>/dev/null || true
+      [ ! -f "$STATUS_DIR/$timer_id.denied" ] || read -r timer_denied timer_request < "$STATUS_DIR/$timer_id.denied" 2>/dev/null || true
       case "$timer_denied" in
         1|2) [ "$EFFECTIVE_REFRESH" -le 300 ] || EFFECTIVE_REFRESH=300 ;;
       esac
-      if [ ! -s "$SOURCE" ]; then
-        if [ "$timer_action" = fetch ] && [ $((now - timer_finished)) -lt "$EFFECTIVE_REFRESH" ]; then
-          continue
-        fi
+      if ! have_source; then
+        [ $((now - timer_attempt)) -ge "$EFFECTIVE_REFRESH" ] || continue
         queue_profile_job_runtime "$timer_id" fetch "initial download"
         continue
       fi
       conf_get "$META" fetched_epoch || true
       fetched_epoch=$CONF_VALUE
       valid_number "$fetched_epoch" || fetched_epoch=0
-      if [ "$timer_action" = fetch ] && [ "$timer_finished" -gt "$fetched_epoch" ]; then
-        fetched_epoch=$timer_finished
-      fi
+      [ "$timer_attempt" -le "$fetched_epoch" ] || fetched_epoch=$timer_attempt
       [ $((now - fetched_epoch)) -ge "$EFFECTIVE_REFRESH" ] || continue
       queue_profile_job_runtime "$timer_id" fetch "scheduled refresh"
     done
@@ -2528,12 +2771,32 @@ rollback_final_config() {
     [ -z "$rollback_reason" ] || printf '%s\n' "$rollback_reason"
   } > "$ERROR_FILE"
   update_source_meta_validation 0 "$rollback_message${rollback_reason:+: $rollback_reason}"
+  # Вместе с конфигом возвращается и ответ, из которого он собран: иначе после
+  # перезапуска контейнера ядро снова получило бы тот, с которым не живёт.
+  read_config_stamp "$FINAL_FAILED" || true
+  rollback_failed_source=$STAMP_SOURCE
+  read_config_stamp "$FINAL" || true
+  if [ -n "$STAMP_SOURCE" ] && [ "$STAMP_SOURCE" != "$rollback_failed_source" ] && [ -s "$SOURCE_PREVIOUS" ] &&
+     [ "$(file_sha256 "$SOURCE_PREVIOUS" | cut -c1-16)" = "$STAMP_SOURCE" ] &&
+     [ "$(file_sha256 "$SOURCE" | cut -c1-16)" = "$rollback_failed_source" ]; then
+    [ -s "$RECEIVED" ] || cp "$SOURCE" "$RECEIVED" 2>/dev/null || rm -f "$RECEIVED"
+    persist_file_if_changed "$SOURCE_PREVIOUS" "$SOURCE" ||
+      event_log ERROR "$ACTIVE_PROFILE_ID" "the previous response could not be put back to storage"
+  fi
   rollback_version_file="$STATUS_DIR/$ACTIVE_PROFILE_ID.version"
   rollback_version=$(cat "$rollback_version_file" 2>/dev/null || printf '0')
   valid_number "$rollback_version" || rollback_version=0
   printf '%s\n' "$((rollback_version + 1))" > "$rollback_version_file"
   event_log ERROR "$ACTIVE_PROFILE_ID" "$rollback_message"
   return 0
+}
+
+rebuild_pending() {
+  conf_get "$JOBS_DIR/$1.request" ACTION && [ "$CONF_VALUE" = rebuild ] && return 0
+  conf_get "$STATUS_DIR/$1.conf" ACTION && [ "$CONF_VALUE" = rebuild ] || return 1
+  conf_get "$STATUS_DIR/$1.conf" STATE || return 1
+  case "$CONF_VALUE" in queued|running) return 0 ;; esac
+  return 1
 }
 
 supervisor() {
@@ -2567,7 +2830,7 @@ supervisor() {
       if [ ! -f "$JOBS_DIR/$active_id.request" ]; then
         case "$active_job_state" in
           ''|idle|ready)
-            if [ -s "$SOURCE" ]; then
+            if have_source; then
               queue_profile_job_runtime "$active_id" rebuild "runtime needs final configuration"
             else
               queue_profile_job_runtime "$active_id" fetch "runtime needs subscription"
@@ -2575,6 +2838,14 @@ supervisor() {
             ;;
         esac
       fi
+      sleep 1
+      continue
+    fi
+
+    # Настройки сменились, и пересборка уже в очереди: прежний конфиг не
+    # запускается ради нескольких секунд.
+    if ! final_is_current && rebuild_pending "$active_id"; then
+      gateway_probe_block || true
       sleep 1
       continue
     fi
@@ -2588,7 +2859,7 @@ supervisor() {
     load_state
     set_profile_context "$active_id" || { sleep 2; continue; }
     load_profile
-    resolve_listener_mode
+    use_final_route
     if ! route_pre_start > "$RUNTIME_DIR/route.log" 2>&1; then
       printf '%s\n' "Failed to apply pre-start routing rules" > "$ERROR_FILE"
       event_log ERROR "$active_id" "routing pre-start failed"
