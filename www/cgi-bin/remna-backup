@@ -14,6 +14,7 @@ BACKUP_HEADER='# RemnaSub RoS backup v1'
 if [ "${REQUEST_METHOD:-GET}" = GET ]; then
   backup_file="$RUNTIME_DIR/backup.$$.txt"
   umask 077
+  state_lock
   backup_total=0
   for backup_profile in "$PROFILES_DIR"/p-*.conf; do
     [ -f "$backup_profile" ] || continue
@@ -33,6 +34,7 @@ if [ "${REQUEST_METHOD:-GET}" = GET ]; then
       done &&
       printf '\n# end\n'
   ) > "$backup_file" 2>/dev/null || { rm -f "$backup_file"; deny 'Не удалось собрать резервную копию'; }
+  state_unlock
   echo 'Content-Type: text/plain; charset=utf-8'
   printf 'Content-Disposition: attachment; filename="remnasub-backup-%s.txt"\n' "$(date +%Y%m%d-%H%M)"
   common_headers
@@ -189,7 +191,6 @@ for old_profile in "$profiles_old"/p-*.conf; do
   ! valid_profile_id "$old_id" || forget_profile_files "$old_id"
 done
 rm -rf "$profiles_old"
-state_unlock
 
 for restored_profile in "$PROFILES_DIR"/p-*.conf; do
   [ -f "$restored_profile" ] || continue
@@ -198,6 +199,7 @@ for restored_profile in "$PROFILES_DIR"/p-*.conf; do
   profile_load "$restored_profile"
   [ -z "$P_SUB_URL_B64" ] || queue_profile_job "$restored_id" fetch "backup restored"
 done
+state_unlock
 rm -rf "$stage"
 kill -HUP 1 2>/dev/null || true
 json_headers

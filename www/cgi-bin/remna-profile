@@ -295,11 +295,9 @@ emit_state_tail() {
 }
 
 # Меняет только активный профиль и флаг запуска, всё остальное переносит
-# как есть. Перечитывает состояние под блокировкой, иначе параллельное
-# "Сохранить настройки" будет затёрто целиком.
+# как есть. Обе записи состояния вызываются под блокировкой, см. begin_change.
 write_state() {
   ws_active="$1" ws_run="$2"
-  state_lock
   state_load
   tmp_state="$RUNTIME_DIR/state.cgi.$$"
   umask 077
@@ -324,15 +322,12 @@ write_state() {
     emit_state_tail
   } > "$tmp_state"
   if ! persist_file_if_changed "$tmp_state" "$STATE"; then
-    state_unlock
     deny 'could not save runtime state'
   fi
-  state_unlock
 }
 
 # Меняет всё, кроме активного профиля и флага запуска.
 write_container_settings() {
-  state_lock
   state_load
   # Рабочие конфиги, собранные до этой записи, узнаются по прежней версии.
   [ "$runtime_settings_changed" != true ] || ST_SETTINGS_REV=$((ST_SETTINGS_REV + 1))
@@ -407,10 +402,8 @@ write_container_settings() {
     printf 'WEB_ACCENT=%s\n' "$web_accent"
   } > "$tmp_state"
   if ! persist_file_if_changed "$tmp_state" "$STATE"; then
-    state_unlock
     deny 'could not save container settings'
   fi
-  state_unlock
 }
 
 # Пустой профиль без адреса. Идентификатор — в BLANK_PROFILE_ID.
@@ -536,8 +529,7 @@ if [ "${REQUEST_METHOD:-GET}" = GET ]; then
   exit 0
 fi
 
-require_post
-load_form
+begin_change
 action=$(form_value action)
 
 case "$action" in

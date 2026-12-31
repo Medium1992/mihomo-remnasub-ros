@@ -1,7 +1,6 @@
 #!/bin/sh
 . /www/cgi-bin/_remna.sh
-require_post
-load_form
+begin_change
 profile_id=$(form_value profile_id)
 [ -n "$profile_id" ] || profile_id="$ACTIVE_PROFILE_ID"
 profile_path=$(profile_file "$profile_id") || deny 'invalid profile id'

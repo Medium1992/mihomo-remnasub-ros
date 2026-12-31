@@ -426,17 +426,21 @@ first_profile_id() {
   return 1
 }
 
-state_load
-ACTIVE_PROFILE_ID="$ST_ACTIVE_PROFILE_ID"
-if ! valid_profile_id "$ACTIVE_PROFILE_ID" || [ ! -f "$PROFILES_DIR/$ACTIVE_PROFILE_ID.conf" ]; then
-  ACTIVE_PROFILE_ID=$(first_profile_id 2>/dev/null || true)
-fi
-PROFILE="$PROFILES_DIR/$ACTIVE_PROFILE_ID.conf"
-profile_source "$ACTIVE_PROFILE_ID" || true
-SOURCE="$PROFILE_SOURCE"
-FINAL="$RUNTIME_DIR/$ACTIVE_PROFILE_ID.config.yaml"
-META="$PROFILES_DIR/$ACTIVE_PROFILE_ID.source.meta"
-ERROR_FILE="$ERRORS_DIR/$ACTIVE_PROFILE_ID.txt"
+# Общие настройки и активная подписка: при старте скрипта и заново под блокировкой.
+load_context() {
+  state_load
+  ACTIVE_PROFILE_ID="$ST_ACTIVE_PROFILE_ID"
+  if ! valid_profile_id "$ACTIVE_PROFILE_ID" || [ ! -f "$PROFILES_DIR/$ACTIVE_PROFILE_ID.conf" ]; then
+    ACTIVE_PROFILE_ID=$(first_profile_id 2>/dev/null || true)
+  fi
+  PROFILE="$PROFILES_DIR/$ACTIVE_PROFILE_ID.conf"
+  profile_source "$ACTIVE_PROFILE_ID" || true
+  SOURCE="$PROFILE_SOURCE"
+  FINAL="$RUNTIME_DIR/$ACTIVE_PROFILE_ID.config.yaml"
+  META="$PROFILES_DIR/$ACTIVE_PROFILE_ID.source.meta"
+  ERROR_FILE="$ERRORS_DIR/$ACTIVE_PROFILE_ID.txt"
+}
+load_context
 
 # %-декодирование стоит два форка, но подавляющее большинство полей формы —
 # числа и слова из белых списков case, в которых декодировать нечего.
@@ -494,3 +498,15 @@ deny() {
 }
 
 require_post() { same_origin_post || deny 'same-origin POST required'; }
+
+# Начало любого запроса, который меняет подписки или настройки. Форма
+# принимается до блокировки: медленный клиент не должен никого держать. Всё
+# остальное, от чтения профиля до постановки задания, идёт под ней, иначе
+# запрос пишет поверх восстановленной копии или меняет адрес в тот миг, когда
+# воркер уже сверил его и ставит ответ. Снимается с выходом скрипта.
+begin_change() {
+  require_post
+  load_form
+  state_lock
+  load_context
+}
