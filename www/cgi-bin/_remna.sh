@@ -12,7 +12,7 @@ ERRORS_DIR="$RUNTIME_DIR/errors"
 EVENT_LOG="$RUNTIME_DIR/events.log"
 UI_STATUS="$RUNTIME_DIR/ui.status"
 UI_REQUEST="$RUNTIME_DIR/ui.request"
-STATE_LOCK="$RUNTIME_DIR/state.lock"
+STATE_LOCK="$RUNTIME_DIR/state.flock"
 UA_CACHE="$RUNTIME_DIR/mihomo.ua"
 
 # httpd отдаёт CGI урезанный PATH, в котором нет /usr/local/bin, поэтому путь
@@ -26,50 +26,11 @@ mkdir -p "$JOBS_DIR" "$STATUS_DIR" "$ERRORS_DIR"
 # ── Блокировка state.conf ────────────────────────────────────
 # state.conf переписывается целиком (read-modify-write), поэтому два
 # параллельных запроса или запрос вперемешку с entrypoint затирают правки
-# друг друга. mkdir атомарен на любой ФС и не требует flock, которого может
-# не быть в Buildroot-rootfs для armv5.
-STATE_LOCK_HELD=0
-state_lock() {
-  lock_spin=0
-  lock_unstamped_since=
-  while ! mkdir "$STATE_LOCK" 2>/dev/null; do
-    lock_spin=$((lock_spin + 1))
-    if [ "$lock_spin" -gt 50 ]; then
-      # Держатель умер, не сняв блокировку: сносим её и заходим сами.
-      # Блокировку без отметки времени только что взяли и ещё не успели
-      # подписать — её срок отсчитываем с момента, как мы её увидели, а не
-      # считаем брошенной сразу.
-      lock_now=$(date +%s)
-      lock_started=$(cat "$STATE_LOCK/epoch" 2>/dev/null || true)
-      case "$lock_started" in
-        ''|*[!0-9]*)
-          [ -n "$lock_unstamped_since" ] || lock_unstamped_since=$lock_now
-          lock_started=$lock_unstamped_since
-          ;;
-        *) lock_unstamped_since= ;;
-      esac
-      if [ $((lock_now - lock_started)) -gt 15 ]; then
-        rm -rf "$STATE_LOCK"
-        lock_unstamped_since=
-      fi
-      lock_spin=0
-      continue
-    fi
-    sleep 0.1 2>/dev/null || sleep 1
-  done
-  STATE_LOCK_HELD=1
-  date +%s > "$STATE_LOCK/epoch" 2>/dev/null || true
-}
-
-# Снимаем только свою блокировку: слепой rm сорвал бы чужую.
-state_unlock() {
-  [ "$STATE_LOCK_HELD" = 1 ] || return 0
-  STATE_LOCK_HELD=0
-  rm -rf "$STATE_LOCK" 2>/dev/null || true
-}
-
-# deny() выходит через exit, поэтому освобождение вешаем на выход из скрипта.
-trap state_unlock EXIT
+# друг друга. Блокировку держит открытый файл: ядро снимает её, когда процесс
+# закончился, даже если он умер, и не раньше, сколько бы ни шла запись на
+# накопитель. Файл создаёт entrypoint.sh.
+state_lock() { exec 9>> "$STATE_LOCK"; flock 9; }
+state_unlock() { exec 9>&-; }
 
 PERSIST_CHANGED=0
 persist_file_if_changed() {
@@ -403,7 +364,7 @@ final_is_current() {
 # Всё, что осталось от удалённого профиля вне его .conf.
 forget_profile_files() {
   rm -f "$PROFILES_DIR/$1.source.yaml" "$PROFILES_DIR/$1.source.meta" \
-    "$RUNTIME_DIR/$1".*.yaml "$ERRORS_DIR/$1.txt" "$JOBS_DIR/$1.request" \
+    "$RUNTIME_DIR/$1".*.yaml "$RUNTIME_DIR/$1".*.request "$ERRORS_DIR/$1.txt" "$JOBS_DIR/$1.request" \
     "$STATUS_DIR/$1.conf" "$STATUS_DIR/$1.version" "$STATUS_DIR/$1.denied" "$STATUS_DIR/$1.attempt"
 }
 

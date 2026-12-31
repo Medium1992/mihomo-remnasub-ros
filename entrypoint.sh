@@ -97,36 +97,13 @@ persist_file_if_changed() {
 }
 
 # Та же блокировка, что в _remna.sh: веб-панель меняет под ней подписки, фоновые
-# циклы — ставят то, что для этих подписок собрали. Держать её можно недолго:
-# через 15 секунд она считается брошенной.
-STATE_LOCK="$RUNTIME_DIR/state.lock"
-state_lock() {
-  lock_spin=0
-  lock_unstamped_since=
-  while ! mkdir "$STATE_LOCK" 2>/dev/null; do
-    lock_spin=$((lock_spin + 1))
-    if [ "$lock_spin" -gt 50 ]; then
-      lock_now=$(date +%s)
-      lock_started=$(cat "$STATE_LOCK/epoch" 2>/dev/null || true)
-      case "$lock_started" in
-        ''|*[!0-9]*)
-          [ -n "$lock_unstamped_since" ] || lock_unstamped_since=$lock_now
-          lock_started=$lock_unstamped_since
-          ;;
-        *) lock_unstamped_since= ;;
-      esac
-      if [ $((lock_now - lock_started)) -gt 15 ]; then
-        rm -rf "$STATE_LOCK"
-        lock_unstamped_since=
-      fi
-      lock_spin=0
-      continue
-    fi
-    sleep 0.1 2>/dev/null || sleep 1
-  done
-  date +%s > "$STATE_LOCK/epoch" 2>/dev/null || true
-}
-state_unlock() { rm -rf "$STATE_LOCK" 2>/dev/null || true; }
+# циклы — ставят то, что для этих подписок собрали. Её держит открытый файл,
+# поэтому ядро снимает её само, если процесс умер, и не раньше. Файл создаётся
+# здесь: открыть готовый можно и при заполненной памяти.
+STATE_LOCK="$RUNTIME_DIR/state.flock"
+: >> "$STATE_LOCK"
+state_lock() { exec 9>> "$STATE_LOCK"; flock 9; }
+state_unlock() { exec 9>&-; }
 
 # Remove interrupted atomic-write leftovers from older or terminated processes.
 rm -f \
@@ -162,7 +139,8 @@ valid_profile_id() {
 
 # SOURCE — последний ответ провайдера, принятый Mihomo: он лежит на накопителе,
 # и после перезапуска конфиг собирается из него. RECEIVED — ответ новее, который
-# ещё не принят или отклонён: он живёт в памяти и рабочий не заменяет.
+# ещё не принят или отклонён: он живёт в памяти и рабочий не заменяет. Рядом
+# записано, на какой запрос он пришёл, см. drop_foreign_answer.
 # SOURCE_PREVIOUS — прошлый принятый, на случай отката.
 set_profile_paths() {
   PROFILE="$PROFILES_DIR/$1.conf"
@@ -170,6 +148,8 @@ set_profile_paths() {
   META="$PROFILES_DIR/$1.source.meta"
   ERROR_FILE="$ERRORS_DIR/$1.txt"
   RECEIVED="$RUNTIME_DIR/$1.source.received.yaml"
+  RECEIVED_REQUEST="$RUNTIME_DIR/$1.source.received.request"
+  ACCEPTED_REQUEST="$RUNTIME_DIR/$1.source.accepted.request"
   SOURCE_PREVIOUS="$RUNTIME_DIR/$1.source.previous.yaml"
   FINAL="$RUNTIME_DIR/$1.config.yaml"
   FINAL_PREVIOUS="$RUNTIME_DIR/$1.config.previous.yaml"
@@ -180,7 +160,7 @@ set_profile_paths() {
 # проверен, точка после него отделяет p-1 от p-1-1.
 forget_profile_files() {
   rm -f "$PROFILES_DIR/$1.source.yaml" "$PROFILES_DIR/$1.source.meta" \
-    "$RUNTIME_DIR/$1".*.yaml "$ERRORS_DIR/$1.txt" \
+    "$RUNTIME_DIR/$1".*.yaml "$RUNTIME_DIR/$1".*.request "$ERRORS_DIR/$1.txt" \
     "$STATUS_DIR/$1.conf" "$STATUS_DIR/$1.version" "$STATUS_DIR/$1.denied" "$STATUS_DIR/$1.attempt"
 }
 
@@ -1478,6 +1458,22 @@ job_request() {
     { sha256sum 2>/dev/null || openssl dgst -sha256 -r 2>/dev/null; } | cut -c1-16
 }
 
+# Ответ, который ещё не принят, годится, только пока подписка запрашивает то же
+# самое: после смены адреса или заголовков это ответ на чужой запрос, и собирать
+# из него нельзя. Последний принятый (SOURCE) остаётся в работе и тогда.
+# Вызывается под блокировкой, состояние и профиль загружены.
+drop_foreign_answer() {
+  [ -e "$RECEIVED" ] || return 0
+  read_received_request
+  [ "$RECEIVED_FOR" != "$(job_request)" ] || return 0
+  rm -f "$RECEIVED" "$RECEIVED_REQUEST"
+}
+read_received_request() {
+  RECEIVED_FOR=
+  [ ! -f "$RECEIVED_REQUEST" ] || read -r RECEIVED_FOR < "$RECEIVED_REQUEST" || true
+  [ -n "$RECEIVED_FOR" ] || RECEIVED_FOR=unknown
+}
+
 claim_job() {
   [ "$JOB_LOST" = 0 ] || return 1
   [ "$JOB_HELD" = 0 ] || return 0
@@ -1651,12 +1647,13 @@ EOF
   # Рабочий YAML на накопителе заменит только принятый Mihomo ответ, см.
   # build_profile_config. Пока он ждёт проверки в памяти.
   if [ -s "$SOURCE" ] && cmp -s "$tmp" "$SOURCE"; then
-    rm -f "$tmp" "$RECEIVED"
+    rm -f "$tmp" "$RECEIVED" "$RECEIVED_REQUEST"
+    printf '%s\n' "$JOB_REQUEST" > "$ACCEPTED_REQUEST" || true
   elif [ -s "$RECEIVED" ] && cmp -s "$tmp" "$RECEIVED"; then
     rm -f "$tmp"
   else
     FETCH_SOURCE_CHANGED=1
-    mv "$tmp" "$RECEIVED" || {
+    printf '%s\n' "$JOB_REQUEST" > "$RECEIVED_REQUEST" && mv "$tmp" "$RECEIVED" || {
       rm -f "$tmp" "$response_headers"
       FETCH_ERROR="Subscription response could not be saved"
       return 1
@@ -2341,6 +2338,7 @@ store_accepted_source() {
   if [ "$store_copied" = 1 ]; then
     if mv "$store_tmp" "$SOURCE"; then
       rm -f "$RECEIVED"
+      mv "$RECEIVED_REQUEST" "$ACCEPTED_REQUEST" 2>/dev/null || true
       return 0
     fi
   fi
@@ -2353,10 +2351,15 @@ store_accepted_source() {
 # принятому: иначе плохой ответ провайдера не давал бы сохранить ни порт, ни
 # правило. Карточка в этом случае всё равно показывает, что ответ отклонён.
 build_profile_config() {
+  # JOB_REQUEST — запрос, на который пришёл собираемый ответ. Принятый раньше
+  # собирается при любом, новый — только пока подписка запрашивает то же.
   if [ ! -s "$RECEIVED" ]; then
+    JOB_REQUEST=
     build_final_config "$SOURCE"
     return
   fi
+  read_received_request
+  JOB_REQUEST=$RECEIVED_FOR
   if build_final_config "$RECEIVED"; then
     if ! store_accepted_source; then
       [ "$JOB_LOST" = 0 ] || return 1
@@ -2367,6 +2370,7 @@ build_profile_config() {
   fi
   [ "$JOB_LOST" = 0 ] && [ -s "$SOURCE" ] && ! final_is_current || return 1
   rejected_error=$BUILD_ERROR rejected_validation=$BUILD_VALIDATION
+  JOB_REQUEST=
   if build_final_config "$SOURCE"; then
     event_log INFO "$ACTIVE_PROFILE_ID" "current settings applied to the last accepted response"
   fi
@@ -2431,6 +2435,9 @@ run_check_job() {
     return 0
   fi
   load_profile
+  state_lock
+  drop_foreign_answer
+  state_unlock
   while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in *=*) ;; *) continue ;; esac
     key=${line%%=*}
@@ -2542,7 +2549,7 @@ core_soft_reload() {
 revoke_profile_runtime() {
   revoke_id="$1"
   revoke_reason="$2"
-  rm -f "$PROFILES_DIR/$revoke_id.source.yaml" "$RUNTIME_DIR/$revoke_id".*.yaml
+  rm -f "$PROFILES_DIR/$revoke_id.source.yaml" "$RUNTIME_DIR/$revoke_id".*.yaml "$RUNTIME_DIR/$revoke_id".*.request
   [ ! -f "$META" ] || update_source_meta_validation 0 "$revoke_reason"
 }
 
@@ -2580,6 +2587,7 @@ process_profile_job() {
   release_job
   [ "$JOB_LOST" = 1 ] || return 0
   event_log INFO "$JOB_ID" "the subscription was changed while the job was running; its result is dropped"
+  rm -f "$RECEIVED" "$RECEIVED_REQUEST"
   [ ! -f "$JOBS_DIR/$JOB_ID.request" ] || return 0
   conf_get "$PROFILE" SUB_URL_B64 || true
   if [ -z "$CONF_VALUE" ] || ! queue_profile_job_runtime "$JOB_ID" fetch "subscription changed"; then
@@ -2597,7 +2605,9 @@ run_profile_job() {
   load_state
   set_profile_context "$job_id" || { state_unlock; return 0; }
   load_profile
+  drop_foreign_answer
   state_unlock
+  [ "$job_action" = fetch ] || have_source || job_action=fetch
   [ "$job_action" != fetch ] || JOB_REQUEST=$(job_request)
   current_http=$(profile_meta_value http_status)
   current_http_line=$(b64_decode_file "$(profile_meta_value http_status_line_b64)")
@@ -2922,7 +2932,10 @@ rollback_final_config() {
   if [ -n "$STAMP_SOURCE" ] && [ "$STAMP_SOURCE" != "$rollback_failed_source" ] && [ -s "$SOURCE_PREVIOUS" ] &&
      [ "$(file_sha256 "$SOURCE_PREVIOUS" | cut -c1-16)" = "$STAMP_SOURCE" ] &&
      [ "$(file_sha256 "$SOURCE" | cut -c1-16)" = "$rollback_failed_source" ]; then
-    [ -s "$RECEIVED" ] || cp "$SOURCE" "$RECEIVED" 2>/dev/null || rm -f "$RECEIVED"
+    if [ ! -s "$RECEIVED" ]; then
+      cp "$SOURCE" "$RECEIVED" 2>/dev/null && mv "$ACCEPTED_REQUEST" "$RECEIVED_REQUEST" 2>/dev/null ||
+        rm -f "$RECEIVED" "$RECEIVED_REQUEST"
+    fi
     persist_file_if_changed "$SOURCE_PREVIOUS" "$SOURCE" ||
       event_log ERROR "$ACTIVE_PROFILE_ID" "the previous response could not be put back to storage"
   fi
