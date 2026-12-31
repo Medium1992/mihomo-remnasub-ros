@@ -73,6 +73,32 @@ adopt_self_pid() {
   case "$self_pid_value" in ''|*[!0-9]*) SELF_PID=$$ ;; *) SELF_PID=$self_pid_value ;; esac
 }
 
+# Начало фонового цикла $1. Если его предшественник погиб посреди работы, после
+# него остались временные файлы с его PID: сборка держит до десятка копий
+# подписки, панель — архив до 32 МиБ, и всё это в памяти роутера, где повтору
+# их уже не хватит места. Сначала снимаются его дочерние процессы (wget, mihomo
+# -t): они пережили его и пишут в эти же файлы. PID предшественника — в <цикл>.pid.
+start_loop() {
+  adopt_self_pid
+  loop_pid_file="$RUNTIME_DIR/$1.pid"
+  loop_old=
+  [ ! -f "$loop_pid_file" ] || read -r loop_old < "$loop_pid_file" || true
+  case "$loop_old" in
+    ''|*[!0-9]*|"$SELF_PID") ;;
+    *)
+      pkill -9 -f "($RUNTIME_DIR|$APP_DIR|$PROFILES_DIR)/[^ ]*[.]$loop_old([.]| |\$)" 2>/dev/null || true
+      state_lock
+      for loop_dir in "$RUNTIME_DIR" "$JOBS_DIR" "$STATUS_DIR" "$ERRORS_DIR" "$CHECKS_DIR" "$APP_DIR" "$PROFILES_DIR"; do
+        for loop_file in "$loop_dir"/*."$loop_old" "$loop_dir"/*."$loop_old".*; do
+          [ ! -f "$loop_file" ] || rm -f "$loop_file"
+        done
+      done
+      state_unlock
+      ;;
+  esac
+  printf '%s\n' "$SELF_PID" > "$loop_pid_file" 2>/dev/null || true
+}
+
 # publish FILE — stdin в файл целиком или никак: прежний остаётся, если для нового
 # не хватило места. Запись идёт через cat: awk из busybox и группа команд, у
 # которой удалась последняя, о нехватке места не сообщают.
@@ -1924,6 +1950,15 @@ SOURCE_B64=$(b64_encode "$ui_source")
 EOF
 }
 
+# Незаконченная установка панели: прежняя возвращается, если новая не встала.
+clean_ui_stage() {
+  for ui_left in "${MIHOMO_DIR:?}"/.ui-previous.*; do
+    [ -d "$ui_left" ] || continue
+    [ -e "$UI_DIR" ] || mv "$ui_left" "$UI_DIR"
+  done
+  rm -rf "${MIHOMO_DIR:?}"/.ui-previous.* "${MIHOMO_DIR:?}"/.ui-stage.*
+}
+
 prepare_external_ui() {
   ui_force="${1:-0}"
   PANEL_ERROR=
@@ -2740,11 +2775,20 @@ requeue_lost_job() {
 
 # При старте воркера, в том числе перезапуске сторожем.
 requeue_interrupted_jobs() {
+  # Пока шло прерванное задание, могло встать новое. Остаётся загрузка, если
+  # хоть одно из двух — она: пересборка нового ответа не принесёт. Под
+  # блокировкой, потому что очередь пополняет и панель.
+  state_lock
   for stalled_job in "$JOBS_DIR"/p-*.running; do
     [ -f "$stalled_job" ] || continue
     stalled_request="${stalled_job%.running}.request"
+    if conf_get "$stalled_request" ACTION && [ "$CONF_VALUE" = rebuild ]; then
+      conf_get "$stalled_job" ACTION || true
+      [ "$CONF_VALUE" = rebuild ] || { mv "$stalled_job" "$stalled_request"; continue; }
+    fi
     if [ -f "$stalled_request" ]; then rm -f "$stalled_job"; else mv "$stalled_job" "$stalled_request"; fi
   done
+  state_unlock
   for stalled_status in "$STATUS_DIR"/p-*.conf; do
     [ -f "$stalled_status" ] || continue
     stalled_id=${stalled_status##*/}
@@ -2756,7 +2800,11 @@ requeue_interrupted_jobs() {
 }
 
 subscription_worker() {
-  adopt_self_pid
+  start_loop subscription
+  for stalled_check in "$CHECKS_DIR"/c-*.result; do
+    conf_get "$stalled_check" STATE && [ "$CONF_VALUE" = running ] || continue
+    write_check_result "$stalled_check" error "Проверка прервана, запустите её ещё раз" || true
+  done
   requeue_interrupted_jobs
   while :; do
     job_found=0
@@ -2799,7 +2847,8 @@ subscription_worker() {
 # Состояние панели пересчитывается, только когда в state.conf поменялся её
 # источник: раньше URL декодировался и маркер читался каждые две секунды.
 panel_worker() {
-  adopt_self_pid
+  start_loop panel
+  clean_ui_stage
   panel_retry_at=0
   panel_signature=
   panel_url=
@@ -2847,7 +2896,7 @@ panel_worker() {
 }
 
 refresh_timer() {
-  adopt_self_pid
+  start_loop timer
   while :; do
     sleep 10
     now=$(date +%s)
@@ -3125,7 +3174,7 @@ supervisor() {
 }
 
 network_settings_watcher() {
-  adopt_self_pid
+  start_loop network
   applied_signature=$(cat "$NETWORK_SIGNATURE_FILE" 2>/dev/null || true)
   while :; do
     sleep 2
