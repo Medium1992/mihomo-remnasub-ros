@@ -168,7 +168,7 @@ done
   printf 'DEFAULT_HWID=%s\n' "${restore_hwid:-$ST_DEFAULT_HWID}"
   printf 'ACTIVE_PROFILE_ID=%s\n' "$restore_active"
   printf 'RUN_ENABLED=%s\n' "$restore_run"
-} > "$stage/state.next" && cp "$stage/state.next" "$state_new" && cmp -s "$stage/state.next" "$state_new" ||
+} | cat > "$stage/state.next" && cp "$stage/state.next" "$state_new" && cmp -s "$stage/state.next" "$state_new" ||
   restore_fail 'Не удалось записать настройки на накопитель, ничего не изменено'
 chmod 600 "$state_new" 2>/dev/null || true
 
@@ -202,5 +202,6 @@ done
 state_unlock
 rm -rf "$stage"
 kill -HUP 1 2>/dev/null || true
+reply_queued
 json_headers
 printf '{"ok":true,"profiles":%s,"active_profile_id":"%s"}\n' "$profile_total" "$restore_active"

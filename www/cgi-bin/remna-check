@@ -65,7 +65,7 @@ check_override() {
 }
 
 token="c-$(date +%s)-$$"
-request_tmp="$CHECKS_DIR/$token.request.tmp"
+check_request="$CHECKS_DIR/$token.request"
 umask 077
 case "$scope" in
   global)
@@ -73,7 +73,7 @@ case "$scope" in
     {
       printf 'PROFILE_ID=%s\n' "$profile_id"
       printf 'GLOBAL_OVERRIDE_B64=%s\n' "$(b64 "$OVERRIDE_TEXT")"
-    } > "$request_tmp"
+    } | publish "$check_request" || deny "В памяти контейнера (/dev/shm) нет места для проверки"
     ;;
   profile)
     check_override "$(form_value local_override)"
@@ -105,10 +105,9 @@ case "$scope" in
       printf 'LOCAL_STORE_SELECTED=%s\n' "$local_store_selected"
       printf 'LOCAL_STORE_FAKE_IP=%s\n' "$local_store_fake_ip"
       printf 'LOCAL_SNIFFER_MODE=%s\n' "$local_sniffer_mode"
-    } > "$request_tmp"
+    } | publish "$check_request" || deny "В памяти контейнера (/dev/shm) нет места для проверки"
     ;;
   *) deny 'invalid check scope' ;;
 esac
-mv "$request_tmp" "$CHECKS_DIR/$token.request"
 json_headers
 printf '{"ok":true,"token":"%s","profile_id":"%s"}\n' "$token" "$profile_id"

@@ -296,6 +296,7 @@ emit_state_tail() {
 
 # Меняет только активный профиль и флаг запуска, всё остальное переносит
 # как есть. Обе записи состояния вызываются под блокировкой, см. begin_change.
+NO_SPACE_TEXT='В памяти контейнера (/dev/shm) нет места, ничего не сохранено'
 write_state() {
   ws_active="$1" ws_run="$2"
   state_load
@@ -320,7 +321,7 @@ write_state() {
     printf 'MIHOMO_SNIFFER_PARSE_PURE_IP=%s\n' "$ST_MIHOMO_SNIFFER_PARSE_PURE_IP"
     printf 'MIHOMO_SNIFFER_OVERRIDE_DESTINATION=%s\n' "$ST_MIHOMO_SNIFFER_OVERRIDE_DESTINATION"
     emit_state_tail
-  } > "$tmp_state"
+  } | cat > "$tmp_state" || { rm -f "$tmp_state"; deny "$NO_SPACE_TEXT"; }
   if ! persist_file_if_changed "$tmp_state" "$STATE"; then
     deny 'could not save runtime state'
   fi
@@ -400,7 +401,7 @@ write_container_settings() {
     printf 'NETWORK_TCP_BUFFER_MAX=%s\n' "$network_tcp_buffer_max"
     printf 'WEB_THEME=%s\n' "$web_theme"
     printf 'WEB_ACCENT=%s\n' "$web_accent"
-  } > "$tmp_state"
+  } | cat > "$tmp_state" || { rm -f "$tmp_state"; deny "$NO_SPACE_TEXT"; }
   if ! persist_file_if_changed "$tmp_state" "$STATE"; then
     deny 'could not save container settings'
   fi
@@ -438,7 +439,7 @@ create_blank_profile() {
     printf 'SUB_TIMEOUT_SECONDS=30\n'
     printf 'SUB_INSECURE_TLS=0\n'
     printf 'SUB_AGE_KEY_B64=\n'
-  } > "$blank_path" || { rm -f "$blank_path"; return 1; }
+  } | cat > "$blank_path" || { rm -f "$blank_path"; return 1; }
 }
 
 if [ "${REQUEST_METHOD:-GET}" = GET ]; then
@@ -572,6 +573,7 @@ case "$action" in
         queue_profile_job "$target_id" fetch "profile selected"
       fi
     fi
+    reply_queued
     json_headers
     printf '{"ok":true,"action":"%s","profile_id":"%s"}\n' "$action" "$target_id"
     exit 0
@@ -592,9 +594,10 @@ case "$action" in
     umask 077
     # Копируется только профиль: загруженный YAML у копии свой и скачивается
     # заново, иначе обе ссылались бы на один ответ сервера.
-    awk -F= -v name="$(b64 "$copy_name")" '$1 == "NAME_B64" { print "NAME_B64=" name; next } { print }' "$source_path" > "$PROFILES_DIR/$profile_id.conf.tmp.$$" \
-      && mv "$PROFILES_DIR/$profile_id.conf.tmp.$$" "$PROFILES_DIR/$profile_id.conf" || deny 'could not copy profile'
+    awk -F= -v name="$(b64 "$copy_name")" '$1 == "NAME_B64" { print "NAME_B64=" name; next } { print }' "$source_path" |
+      publish "$PROFILES_DIR/$profile_id.conf" || deny 'could not copy profile'
     [ -z "$P_SUB_URL_B64" ] || queue_profile_job "$profile_id" fetch "profile duplicated"
+    reply_queued
     json_headers
     printf '{"ok":true,"created":"%s"}\n' "$profile_id"
     exit 0
@@ -607,6 +610,7 @@ case "$action" in
     [ "${#name}" -le 80 ] || deny 'Profile name is too long'
     create_blank_profile "$name" || deny 'could not create profile'
     profile_id=$BLANK_PROFILE_ID
+    reply_queued
     json_headers
     printf '{"ok":true,"created":"%s"}\n' "$profile_id"
     exit 0
@@ -616,8 +620,7 @@ case "$action" in
     profile_path=$(profile_file "$target_id") || deny 'invalid profile id'
     [ -f "$profile_path" ] || deny 'profile not found'
     active_id="${ST_ACTIVE_PROFILE_ID:-$ACTIVE_PROFILE_ID}"
-    status_load "$target_id"
-    if [ -f "$JOBS_DIR/$target_id.request" ] || [ "$S_STATE" = running ]; then
+    if [ -f "$JOBS_DIR/$target_id.request" ] || [ -f "$JOBS_DIR/$target_id.running" ]; then
       deny 'Подписка сейчас обновляется, удалите её после окончания'
     fi
     # Удалить можно любую подписку. Вместо активной выбирается другая, а на
@@ -663,6 +666,7 @@ case "$action" in
         kill -HUP 1 2>/dev/null || true
       fi
     fi
+    reply_queued
     json_headers
     printf '{"ok":true,"deleted":"%s","active_profile_id":"%s"}\n' "$target_id" "${delete_successor:-$active_id}"
     exit 0
@@ -891,6 +895,7 @@ case "$action" in
         queue_profile_job "$refetch_id" fetch "request headers changed" && source_refresh=true
       done
     fi
+    reply_queued
     json_headers
     printf '{"ok":true,"action":"save-settings","panel_update":%s,"core_rebuild":%s,"source_refresh":%s}\n' "$panel_update" "$core_rebuild" "$source_refresh"
     exit 0
@@ -998,7 +1003,7 @@ umask 077
   printf 'SUB_INSECURE_TLS=%s\n' "$insecure"
   printf 'SUB_AGE_KEY_B64=%s\n' "$(b64 "$age_key")"
   printf 'BUILD_REV=%s\n' "$build_rev"
-} > "$tmp"
+} | cat > "$tmp" || { rm -f "$tmp"; deny "$NO_SPACE_TEXT"; }
 persist_file_if_changed "$tmp" "$target_path" || deny 'could not save profile'
 queued=false
 queued_action=
@@ -1011,5 +1016,6 @@ elif [ "$old_build_signature" != "$new_build_signature" ] && profile_source "$ta
   queued=true
   queued_action=rebuild
 fi
+reply_queued
 json_headers
 printf '{"ok":true,"queued":%s,"queued_action":"%s"}\n' "$queued" "$queued_action"

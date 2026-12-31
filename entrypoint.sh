@@ -73,6 +73,24 @@ adopt_self_pid() {
   case "$self_pid_value" in ''|*[!0-9]*) SELF_PID=$$ ;; *) SELF_PID=$self_pid_value ;; esac
 }
 
+# publish FILE — stdin в файл целиком или никак: прежний остаётся, если для нового
+# не хватило места. Запись идёт через cat: awk из busybox и группа команд, у
+# которой удалась последняя, о нехватке места не сообщают.
+publish() {
+  cat > "$1.tmp.$SELF_PID" && mv "$1.tmp.$SELF_PID" "$1" && return 0
+  rm -f "$1.tmp.$SELF_PID"
+  return 1
+}
+
+# whole FILE КОМАНДА… — вывод команды в файл целиком. Код возврата — её, а если
+# не хватило места — NO_SPACE. Команда выполняется в подшелле.
+NO_SPACE=28
+whole() {
+  whole_file="$1"
+  shift
+  (set -o pipefail; "$@" | { cat > "$whole_file" || exit "$NO_SPACE"; })
+}
+
 PERSIST_CHANGED=0
 persist_file_if_changed() {
   persist_candidate="$1"
@@ -200,9 +218,8 @@ write_profile_status() {
   shift 9
   status_message="$1"
   status_validation="$2"
-  status_tmp="$STATUS_DIR/$status_id.conf.tmp.$SELF_PID"
   umask 077
-  cat > "$status_tmp" <<EOF
+  publish "$STATUS_DIR/$status_id.conf" <<EOF
 STATE=$status_state
 STAGE=$status_stage
 ACTION=$status_action
@@ -214,7 +231,6 @@ BYTES=$status_bytes
 MESSAGE_B64=$(b64_encode "$status_message")
 VALIDATION_B64=$(b64_encode "$status_validation")
 EOF
-  mv "$status_tmp" "$STATUS_DIR/$status_id.conf"
 }
 
 queue_profile_job_runtime() {
@@ -227,14 +243,12 @@ queue_profile_job_runtime() {
   queue_file="$JOBS_DIR/$queue_id.request"
   existing_action=$(awk -F= '$1 == "ACTION" { print $2; exit }' "$queue_file" 2>/dev/null || true)
   [ "$existing_action" != fetch ] || queue_action=fetch
-  queue_tmp="$queue_file.tmp.$SELF_PID"
   umask 077
-  cat > "$queue_tmp" <<EOF
+  publish "$queue_file" <<EOF
 ACTION=$queue_action
 REQUESTED_EPOCH=$(date +%s)
 REASON_B64=$(b64_encode "$queue_reason")
 EOF
-  mv "$queue_tmp" "$queue_file"
 }
 
 first_profile_id() {
@@ -304,24 +318,24 @@ replace_state_active_profile() {
   replacement_id="$1"
   [ -f "$STATE" ] || return 0
   replacement_tmp="$RUNTIME_DIR/state-active.$SELF_PID"
-  awk -F= -v id="$replacement_id" '
+  whole "$replacement_tmp" awk -F= -v id="$replacement_id" '
     BEGIN { replaced=0 }
     $1 == "ACTIVE_PROFILE_ID" { print "ACTIVE_PROFILE_ID=" id; replaced=1; next }
     { print }
     END { if (!replaced) print "ACTIVE_PROFILE_ID=" id }
-  ' "$STATE" > "$replacement_tmp"
+  ' "$STATE" || { rm -f "$replacement_tmp"; return 1; }
   persist_file_if_changed "$replacement_tmp" "$STATE"
 }
 
 disable_state_runtime() {
   [ -f "$STATE" ] || return 0
   runtime_tmp="$RUNTIME_DIR/state-runtime.$SELF_PID"
-  awk -F= '
+  whole "$runtime_tmp" awk -F= '
     BEGIN { replaced=0 }
     $1 == "RUN_ENABLED" { print "RUN_ENABLED=0"; replaced=1; next }
     { print }
     END { if (!replaced) print "RUN_ENABLED=0" }
-  ' "$STATE" > "$runtime_tmp"
+  ' "$STATE" || { rm -f "$runtime_tmp"; return 1; }
   persist_file_if_changed "$runtime_tmp" "$STATE"
 }
 
@@ -662,14 +676,13 @@ effective_global_headers() {
 }
 
 effective_request_headers() {
-  request_global="$RUNTIME_DIR/request-global.$SELF_PID.headers"
-  request_local="$RUNTIME_DIR/request-local.$SELF_PID.headers"
-  effective_global_headers > "$request_global"
-  : > "$request_local"
-  if [ "$LOCAL_OVERRIDE_ENABLED" = 1 ]; then
-    b64_decode_file "$SUB_HEADERS_B64" > "$request_local"
-  fi
-  awk '
+  # Без временных файлов: обрезанный отправил бы запрос без x-hwid, и провайдер
+  # счёл бы устройство чужим. Строка без двоеточия отделяет общие от своих.
+  {
+    effective_global_headers
+    echo '----'
+    [ "$LOCAL_OVERRIDE_ENABLED" != 1 ] || b64_decode_file "$SUB_HEADERS_B64"
+  } | awk '
     function trim(value) {
       gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
       return value
@@ -691,16 +704,15 @@ effective_request_headers() {
       names[normalized] = key
       values[normalized] = value
     }
-    FNR == NR { add($0, 0); next }
-    { add($0, 1) }
+    $0 == "----" { own = 1; next }
+    { add($0, own) }
     END {
       for (i = 1; i <= count; i++) {
         normalized = order[i]
         print names[normalized] ": " values[normalized]
       }
     }
-  ' "$request_global" "$request_local"
-  rm -f "$request_global" "$request_local"
+  '
 }
 
 external_ui_preset_url() {
@@ -1266,8 +1278,8 @@ inspect_source_vless_state() {
   SOURCE_PROXY_COUNT=0
   SOURCE_PROXIES_KNOWN=0
   SOURCE_HAS_PROVIDERS=1
-  plain_top_keys "${1:-$SOURCE}" > "$inspect_file" || { rm -f "$inspect_file"; return 0; }
-  ! section_items "$inspect_file" proxies > "$source_items_file" 2>/dev/null || SOURCE_PROXIES_KNOWN=1
+  whole "$inspect_file" plain_top_keys "${1:-$SOURCE}" || { rm -f "$inspect_file"; return 0; }
+  ! whole "$source_items_file" section_items "$inspect_file" proxies 2>/dev/null || SOURCE_PROXIES_KNOWN=1
   awk -v summary="$source_summary_file" "$AWK_ITEM_LINE"'
     function flush(compact) {
       if (!have_item) return
@@ -1343,7 +1355,7 @@ write_source_meta() {
     esac
   fi
   umask 077
-  cat > "$meta_tmp" <<EOF
+  cat > "$meta_tmp" <<EOF || { rm -f "$meta_tmp"; return 1; }
 fetched_at=$(date -Iseconds)
 fetched_epoch=$(date +%s)
 bytes=$FETCH_BYTES
@@ -1369,13 +1381,11 @@ update_source_meta_validation() {
   validation_text="$2"
   meta_tmp="$RUNTIME_DIR/meta-validation.$ACTIVE_PROFILE_ID.$SELF_PID"
   umask 077
-  if [ -f "$META" ]; then
-    awk -F= '$1 != "configuration_valid" && $1 != "validation_b64" { print }' "$META" > "$meta_tmp"
-  else
-    : > "$meta_tmp"
-  fi
-  printf 'configuration_valid=%s\n' "$validation_state" >> "$meta_tmp"
-  printf 'validation_b64=%s\n' "$(b64_encode "$validation_text")" >> "$meta_tmp"
+  {
+    [ ! -f "$META" ] || awk -F= '$1 != "configuration_valid" && $1 != "validation_b64" { print }' "$META"
+    printf 'configuration_valid=%s\n' "$validation_state"
+    printf 'validation_b64=%s\n' "$(b64_encode "$validation_text")"
+  } | cat > "$meta_tmp" || { rm -f "$meta_tmp"; return 1; }
   persist_file_if_changed "$meta_tmp" "$META"
 }
 
@@ -1573,7 +1583,7 @@ EOF
         [ ! -f "$fetch_denied_file" ] || read -r fetch_denied fetch_denied_seen < "$fetch_denied_file" 2>/dev/null || true
         valid_number "$fetch_denied" && [ "$fetch_denied_seen" = "$fetch_denied_request" ] || fetch_denied=0
         fetch_denied=$((fetch_denied + 1))
-        printf '%s %s\n' "$fetch_denied" "$fetch_denied_request" > "$fetch_denied_file" 2>/dev/null || true
+        printf '%s %s\n' "$fetch_denied" "$fetch_denied_request" | publish "$fetch_denied_file" || true
         # Рабочий конфиг живёт в /dev/shm и после перезапуска контейнера
         # появляется не сразу, поэтому годным считается и сохранённый YAML:
         # на накопитель попадает только принятый.
@@ -1732,9 +1742,10 @@ write_listeners_overlay() {
   [ "$ROUTE_MODE" != redir-tproxy ] || [ "$REDIR_PORT" != "$TPROXY_PORT" ] || return 1
   listeners_items="$RUNTIME_DIR/listeners-items.$SELF_PID.txt"
   listeners_rc=0
-  section_items "$listeners_input" listeners > "$listeners_items" || listeners_rc=$?
+  whole "$listeners_items" section_items "$listeners_input" listeners || listeners_rc=$?
   case "$listeners_rc" in
     0|4|5) ;;
+    "$NO_SPACE") rm -f "$listeners_items"; return "$NO_SPACE" ;;
     *) rm -f "$listeners_items"; return 2 ;;
   esac
   echo 'listeners:'
@@ -1904,15 +1915,13 @@ write_ui_status() {
   ui_state="$1"
   ui_message="$2"
   ui_source="$3"
-  ui_tmp="$UI_STATUS.tmp.$SELF_PID"
   umask 077
-  cat > "$ui_tmp" <<EOF
+  publish "$UI_STATUS" <<EOF
 STATE=$ui_state
 UPDATED_EPOCH=$(date +%s)
 MESSAGE_B64=$(b64_encode "$ui_message")
 SOURCE_B64=$(b64_encode "$ui_source")
 EOF
-  mv "$ui_tmp" "$UI_STATUS"
 }
 
 prepare_external_ui() {
@@ -1991,8 +2000,13 @@ prepare_external_ui() {
   log "external UI installed into $UI_DIR"
 }
 
+NO_SPACE_TEXT="В памяти контейнера (/dev/shm) не хватило места, рабочая конфигурация не менялась"
+
 replace_top_level_block() {
-  rtlb_input="$1" rtlb_output="$2" rtlb_key="$3" rtlb_replacement="$4"
+  whole "$2" replace_top_level_text "$1" "$3" "$4"
+}
+replace_top_level_text() {
+  rtlb_input="$1" rtlb_key="$2" rtlb_replacement="$3"
   # Комментарии и пустые строки, идущие сразу за удаляемым блоком, обычно
   # относятся к следующему ключу, поэтому они придерживаются в буфере и
   # возвращаются, если дальше действительно начинается top-level ключ.
@@ -2003,10 +2017,10 @@ replace_top_level_block() {
     skip && is_top($0) { for (i = 1; i <= held; i++) print hold[i]; held=0; skip=0 }
     skip { held=0; next }
     !skip { print }
-  ' "$rtlb_input" > "$rtlb_output"
+  ' "$rtlb_input"
   if [ -s "$rtlb_replacement" ]; then
-    printf '\n' >> "$rtlb_output"
-    cat "$rtlb_replacement" >> "$rtlb_output"
+    printf '\n'
+    cat "$rtlb_replacement"
   fi
 }
 
@@ -2023,7 +2037,7 @@ is_merge_key() {
 # (rules: [a, b]) не поддерживается, пустая ([] или {}) считается пустой.
 merge_top_level_block() {
   mtlb_input="$1" mtlb_output="$2" mtlb_target="$3" mtlb_op="$4" mtlb_children="$5"
-  awk -v key="$mtlb_target" -v op="$mtlb_op" -v children="$mtlb_children" '
+  whole "$mtlb_output" awk -v key="$mtlb_target" -v op="$mtlb_op" -v children="$mtlb_children" '
     function is_top(line) { return line ~ /^[^][:space:]#{},[-][^:]*:/ }
     function indent(line, copy) { copy = line; sub(/[^ ].*$/, "", copy); return length(copy) }
     function content(line) { return line !~ /^[[:space:]]*(#|$)/ }
@@ -2072,17 +2086,17 @@ merge_top_level_block() {
         if ((op == "prepend" && i == start) || (op == "append" && i == last)) emit_children(target_indent)
       }
     }
-  ' "$mtlb_input" > "$mtlb_output"
+  ' "$mtlb_input"
 }
 
 apply_top_level_override() {
   atlo_input="$1" atlo_output="$2" atlo_override="$3"
-  ATLO_ERROR=
-  cp "$atlo_input" "$atlo_output"
-  [ -s "$atlo_override" ] || return 0
+  ATLO_ERROR="$NO_SPACE_TEXT"
+  cp "$atlo_input" "$atlo_output" || return 1
+  [ -s "$atlo_override" ] || { ATLO_ERROR=; return 0; }
   atlo_keys="$atlo_output.keys"
   atlo_block="$atlo_output.block"
-  awk '/^[^[:space:]#-][^:]*:/ { sub(/:.*/, ""); print }' "$atlo_override" > "$atlo_keys"
+  whole "$atlo_keys" awk '/^[^[:space:]#-][^:]*:/ { sub(/:.*/, ""); print }' "$atlo_override" || return 1
   # Сначала замены, потом дописывания: так append-rules работает и поверх
   # rules, переписанных в том же оверрайде.
   for atlo_pass in replace merge; do
@@ -2093,39 +2107,43 @@ apply_top_level_override() {
       else
         [ "$atlo_pass" = replace ] || continue
       fi
-      awk -v key="$atlo_key" -v body="$atlo_pass" '
+      whole "$atlo_block" awk -v key="$atlo_key" -v body="$atlo_pass" '
         function is_top(line) { return line ~ /^[^][:space:]#{},[-][^:]*:/ }
         $0 ~ "^" key ":([[:space:]]|$)" { copy=1; if (body != "merge") print; next }
         copy && is_top($0) { exit }
         copy { print }
-      ' "$atlo_override" > "$atlo_block"
+      ' "$atlo_override" || return 1
       if [ "$atlo_pass" = replace ]; then
         [ -s "$atlo_block" ] || continue
-        replace_top_level_block "$atlo_output" "$atlo_output.next" "$atlo_key" "$atlo_block"
+        replace_top_level_block "$atlo_output" "$atlo_output.next" "$atlo_key" "$atlo_block" || return 1
       else
         grep -q '^[[:space:]]*[^[:space:]#]' "$atlo_block" || continue
         atlo_op=${atlo_key%%-*}
         atlo_target=${atlo_key#*-}
-        if ! merge_top_level_block "$atlo_output" "$atlo_output.next" "$atlo_target" "$atlo_op" "$atlo_block"; then
+        atlo_rc=0
+        merge_top_level_block "$atlo_output" "$atlo_output.next" "$atlo_target" "$atlo_op" "$atlo_block" || atlo_rc=$?
+        [ "$atlo_rc" != "$NO_SPACE" ] || return 1
+        if [ "$atlo_rc" != 0 ]; then
           ATLO_ERROR="$atlo_key: секция $atlo_target в подписке записана в flow-стиле ([...]), дописать в неё нельзя"
           rm -f "$atlo_keys" "$atlo_block" "$atlo_output.next"
           return 1
         fi
       fi
-      mv "$atlo_output.next" "$atlo_output"
+      mv "$atlo_output.next" "$atlo_output" || return 1
     done < "$atlo_keys"
   done
+  ATLO_ERROR=
   rm -f "$atlo_keys" "$atlo_block"
 }
 
 remove_top_level_keys() {
   rtlk_input="$1" rtlk_output="$2"; shift 2
-  cp "$rtlk_input" "$rtlk_output"
+  cp "$rtlk_input" "$rtlk_output" || return 1
   rtlk_empty="$RUNTIME_DIR/empty.yaml"
   : > "$rtlk_empty"
   for rtlk_key in "$@"; do
-    replace_top_level_block "$rtlk_output" "$rtlk_output.next" "$rtlk_key" "$rtlk_empty"
-    mv "$rtlk_output.next" "$rtlk_output"
+    replace_top_level_block "$rtlk_output" "$rtlk_output.next" "$rtlk_key" "$rtlk_empty" || return 1
+    mv "$rtlk_output.next" "$rtlk_output" || return 1
   done
 }
 
@@ -2228,29 +2246,32 @@ build_final_config() {
   : > "$controller_overlay"
   : > "$managed_overlay"
   : > "$local_override"
+  # Обрезанный файл часто остаётся верным YAML, просто без части правил, и
+  # проверку Mihomo проходит. Поэтому каждый шаг сверяет, что записал всё.
   if [ "$LOCAL_OVERRIDE_ENABLED" = 1 ]; then
-    b64_decode_file "$LOCAL_OVERRIDE_B64" | plain_top_keys > "$local_override"
+    b64_decode_file "$LOCAL_OVERRIDE_B64" | plain_top_keys | cat > "$local_override" || { build_fail "$NO_SPACE_TEXT"; return 1; }
   fi
   : > "$global_override"
-  b64_decode_file "$GLOBAL_OVERRIDE_B64" | plain_top_keys > "$global_override"
+  b64_decode_file "$GLOBAL_OVERRIDE_B64" | plain_top_keys | cat > "$global_override" || { build_fail "$NO_SPACE_TEXT"; return 1; }
   plain_source="$build_prefix.source.yaml"
-  plain_top_keys "$build_source" > "$plain_source" || { build_fail "Не хватило места для сборки конфигурации"; return 1; }
-  write_controller_overlay > "$controller_overlay" || { build_fail "Mihomo controller settings are invalid"; return 1; }
-  write_managed_overlay > "$managed_overlay"
+  whole "$plain_source" plain_top_keys "$build_source" || { build_fail "$NO_SPACE_TEXT"; return 1; }
+  whole "$controller_overlay" write_controller_overlay || { build_fail "$NO_SPACE_TEXT"; return 1; }
+  whole "$managed_overlay" write_managed_overlay || { build_fail "$NO_SPACE_TEXT"; return 1; }
   # Глобальный оверрайд накладывается первым, локальный поверх него: у
   # профиля должна быть возможность отменить общее правило.
   global_config="$build_prefix.global.yaml"
   apply_top_level_override "$plain_source" "$global_config" "$global_override" || { build_fail "Общий YAML: $ATLO_ERROR"; return 1; }
   apply_top_level_override "$global_config" "$local_config" "$local_override" || { build_fail "Локальный YAML: $ATLO_ERROR"; return 1; }
-  apply_top_level_override "$local_config" "$managed_config" "$managed_overlay"
+  apply_top_level_override "$local_config" "$managed_config" "$managed_overlay" || { build_fail "$ATLO_ERROR"; return 1; }
   overlay_rc=0
-  write_listeners_overlay "$managed_config" > "$overlay" || overlay_rc=$?
+  whole "$overlay" write_listeners_overlay "$managed_config" || overlay_rc=$?
   case "$overlay_rc" in
     0) ;;
     2) build_fail "Секцию listeners не удалось разобрать: запишите её списком, по элементу «- name: ...» на вход"; return 1 ;;
+    "$NO_SPACE") build_fail "$NO_SPACE_TEXT"; return 1 ;;
     *) build_fail "Listener settings are invalid"; return 1 ;;
   esac
-  replace_top_level_block "$managed_config" "$listeners_config" listeners "$overlay"
+  replace_top_level_block "$managed_config" "$listeners_config" listeners "$overlay" || { build_fail "$NO_SPACE_TEXT"; return 1; }
   # Входы живут в конфиге дважды: верхнеуровневыми ключами и записями в
   # listeners. Вырезать надо оба места, иначе выключённый в панели SOCKS
   # всё равно поднимется из socks-port.
@@ -2269,8 +2290,8 @@ build_final_config() {
     external-ui-url \
     external-ui-name \
     external-doh-server \
-    secret
-  apply_top_level_override "$controller_base" "$candidate" "$controller_overlay"
+    secret || { build_fail "$NO_SPACE_TEXT"; return 1; }
+  apply_top_level_override "$controller_base" "$candidate" "$controller_overlay" || { build_fail "$ATLO_ERROR"; return 1; }
   port_conflict=$(find_port_conflict "$candidate")
   [ -z "$port_conflict" ] || { build_fail "$port_conflict"; return 1; }
   if ! mihomo -t -d "$MIHOMO_DIR" -f "$candidate" > "$validate_log" 2>&1; then
@@ -2284,7 +2305,7 @@ build_final_config() {
     rm -f "$build_prefix".*
     return 0
   fi
-  { write_config_stamp "$build_source"; cat "$candidate"; } > "$candidate.stamped" && mv "$candidate.stamped" "$candidate" || {
+  { write_config_stamp "$build_source"; cat "$candidate"; } | cat > "$candidate.stamped" && mv "$candidate.stamped" "$candidate" || {
     build_fail "Проверенную конфигурацию не удалось сохранить"
     return 1
   }
@@ -2309,8 +2330,7 @@ build_final_config() {
     final_version=$(cat "$final_version_file" 2>/dev/null || printf '0')
     valid_number "$final_version" || final_version=0
     final_version=$((final_version + 1))
-    printf '%s\n' "$final_version" > "$final_version_file.tmp.$SELF_PID"
-    mv "$final_version_file.tmp.$SELF_PID" "$final_version_file"
+    printf '%s\n' "$final_version" | publish "$final_version_file" || true
   fi
   update_source_meta_validation 1 "$BUILD_VALIDATION"
   rm -f "$build_prefix".*
@@ -2403,15 +2423,13 @@ trap stop TERM INT
 
 write_check_result() {
   wcr_file="$1"
-  wcr_tmp="$wcr_file.tmp.$SELF_PID"
   umask 077
   {
     printf 'STATE=%s\n' "$2"
     printf 'FINISHED_EPOCH=%s\n' "$(date +%s)"
     printf 'MESSAGE_B64=%s\n' "$(b64_encode "${3:-}")"
     printf 'VALIDATION_B64=%s\n' "$(b64_encode "${4:-}")"
-  } > "$wcr_tmp"
-  mv "$wcr_tmp" "$wcr_file"
+  } | publish "$wcr_file"
 }
 
 # Проверка из веб-панели: сборка с несохранёнными оверрайдами поверх
@@ -2623,7 +2641,7 @@ run_profile_job() {
     job_finished=$(date +%s)
     # Время попытки хранится отдельно от статуса: следом может пройти
     # пересборка, и без него таймер повторял бы неудачную загрузку сразу.
-    printf '%s\n' "$job_finished" > "$STATUS_DIR/$job_id.attempt"
+    printf '%s\n' "$job_finished" | publish "$STATUS_DIR/$job_id.attempt" || true
     if [ "$fetch_rc" -ne 0 ]; then
       if [ "$FETCH_REVOKED" = denied ]; then
         revoke_profile_runtime "$job_id" "Subscription access denied by the provider"
@@ -2696,31 +2714,44 @@ run_profile_job() {
   fi
 }
 
-# Воркер снимает файл задания, как только берёт его в работу. Если он умер
-# посреди загрузки или сборки (на роутере это обычно OOM), статус так и
-# остался бы running: плановое обновление такую подписку пропускает, а
-# supervisor не ставит ей сборку. Поэтому при каждом старте воркера, в том
-# числе перезапуске сторожем, такие задания возвращаются в очередь.
+# Пока задание ждёт, есть файл .request, пока идёт — .running. Статус для панели
+# пишется отдельно и может отстать: воркер умер посреди работы (на роутере это
+# обычно OOM) или в памяти не хватило места на новый. Поэтому, занята ли
+# подписка, решают файлы, а статус queued или running без них значит, что
+# задание потерялось: оно возвращается в очередь.
+job_pending() { [ -f "$JOBS_DIR/$1.request" ] || [ -f "$JOBS_DIR/$1.running" ]; }
+
+requeue_lost_job() {
+  stalled_id="$1"
+  ! job_pending "$stalled_id" || return 1
+  conf_get "$STATUS_DIR/$stalled_id.conf" STATE || true
+  case "$CONF_VALUE" in queued|running) ;; *) return 1 ;; esac
+  conf_get "$STATUS_DIR/$stalled_id.conf" ACTION || true
+  stalled_action=$CONF_VALUE
+  case "$stalled_action" in fetch|rebuild) ;; *) stalled_action=fetch ;; esac
+  set_profile_context "$stalled_id" || return 1
+  [ "$stalled_action" = fetch ] || have_source || stalled_action=fetch
+  if queue_profile_job_runtime "$stalled_id" "$stalled_action" "interrupted job"; then
+    event_log INFO "$stalled_id" "interrupted $stalled_action job queued again"
+  else
+    write_profile_status "$stalled_id" error "$stalled_action" "$stalled_action" 0 "$(date +%s)" "" "" 0 "Задание было прервано" "" || true
+  fi
+}
+
+# При старте воркера, в том числе перезапуске сторожем.
 requeue_interrupted_jobs() {
+  for stalled_job in "$JOBS_DIR"/p-*.running; do
+    [ -f "$stalled_job" ] || continue
+    stalled_request="${stalled_job%.running}.request"
+    if [ -f "$stalled_request" ]; then rm -f "$stalled_job"; else mv "$stalled_job" "$stalled_request"; fi
+  done
   for stalled_status in "$STATUS_DIR"/p-*.conf; do
     [ -f "$stalled_status" ] || continue
     stalled_id=${stalled_status##*/}
     stalled_id=${stalled_id%.conf}
     valid_profile_id "$stalled_id" || continue
     [ -f "$PROFILES_DIR/$stalled_id.conf" ] || { rm -f "$stalled_status"; continue; }
-    [ ! -f "$JOBS_DIR/$stalled_id.request" ] || continue
-    conf_get "$stalled_status" STATE || true
-    case "$CONF_VALUE" in queued|running) ;; *) continue ;; esac
-    conf_get "$stalled_status" ACTION || true
-    stalled_action=$CONF_VALUE
-    case "$stalled_action" in fetch|rebuild) ;; *) stalled_action=rebuild ;; esac
-    set_profile_context "$stalled_id"
-    [ "$stalled_action" = fetch ] || have_source || stalled_action=fetch
-    if queue_profile_job_runtime "$stalled_id" "$stalled_action" "interrupted job"; then
-      event_log INFO "$stalled_id" "interrupted $stalled_action job queued again"
-    else
-      write_profile_status "$stalled_id" error "$stalled_action" "$stalled_action" 0 "$(date +%s)" "" "" 0 "Задание было прервано" ""
-    fi
+    requeue_lost_job "$stalled_id" || true
   done
 }
 
@@ -2742,12 +2773,12 @@ subscription_worker() {
       job_id=${job_request##*/}
       job_id=${job_id%.request}
       valid_profile_id "$job_id" || { rm -f "$job_request"; continue; }
-      job_work="$job_request.work.$SELF_PID"
+      job_work="$JOBS_DIR/$job_id.running"
       mv "$job_request" "$job_work" 2>/dev/null || continue
       conf_get "$job_work" ACTION || true
       job_action=$CONF_VALUE
-      rm -f "$job_work"
-      case "$job_action" in fetch|rebuild) ;; *) continue ;; esac
+      # Нечитаемое задание не выбрасывается: загрузка включает и сборку.
+      case "$job_action" in fetch|rebuild) ;; *) job_action=fetch ;; esac
       process_profile_job "$job_id" "$job_action"
       # Профиль могли удалить, пока шла загрузка: всё, что задание успело
       # записать, иначе осталось бы на флешке сиротами.
@@ -2756,6 +2787,10 @@ subscription_worker() {
       state_lock
       [ -f "$PROFILES_DIR/$job_id.conf" ] || forget_profile_files "$job_id"
       state_unlock
+      # Итог не записался: места нет. Повтор поставит таймер, но не сразу.
+      conf_get "$STATUS_DIR/$job_id.conf" STATE || true
+      case "$CONF_VALUE" in running) [ -f "$job_request" ] || sleep 30 ;; esac
+      rm -f "$job_work"
     done
     [ "$job_found" = 1 ] && sleep 1 || sleep 2
   done
@@ -2822,11 +2857,9 @@ refresh_timer() {
       timer_id=${timer_id%.conf}
       set_profile_context "$timer_id" || continue
       load_profile
+      ! job_pending "$timer_id" || continue
+      ! requeue_lost_job "$timer_id" || continue
       [ -n "$SUB_URL_B64" ] || continue
-      [ -f "$JOBS_DIR/$timer_id.request" ] && continue
-      timer_status="$STATUS_DIR/$timer_id.conf"
-      conf_get "$timer_status" STATE || true
-      case "$CONF_VALUE" in queued|running) continue ;; esac
       timer_attempt=0
       [ ! -f "$STATUS_DIR/$timer_id.attempt" ] || read -r timer_attempt < "$STATUS_DIR/$timer_id.attempt" 2>/dev/null || true
       valid_number "$timer_attempt" || timer_attempt=0
@@ -2855,7 +2888,6 @@ refresh_timer() {
 }
 
 write_core_status() {
-  core_status_tmp="$CORE_STATUS.tmp.$SELF_PID"
   umask 077
   {
     printf 'STATE=%s\n' "$1"
@@ -2865,8 +2897,7 @@ write_core_status() {
     printf 'RETRY_IN=%s\n' "${5:-0}"
     printf 'UPDATED_EPOCH=%s\n' "$(date +%s)"
     printf 'REASON_B64=%s\n' "$(b64_encode "${6:-}")"
-  } > "$core_status_tmp"
-  mv "$core_status_tmp" "$CORE_STATUS"
+  } | publish "$CORE_STATUS"
 }
 
 # Вывод ядра идёт через FIFO в awk: тот печатает его в журнал контейнера, как
@@ -2942,7 +2973,7 @@ rollback_final_config() {
   rollback_version_file="$STATUS_DIR/$ACTIVE_PROFILE_ID.version"
   rollback_version=$(cat "$rollback_version_file" 2>/dev/null || printf '0')
   valid_number "$rollback_version" || rollback_version=0
-  printf '%s\n' "$((rollback_version + 1))" > "$rollback_version_file"
+  printf '%s\n' "$((rollback_version + 1))" | publish "$rollback_version_file" || true
   event_log ERROR "$ACTIVE_PROFILE_ID" "$rollback_message"
   return 0
 }

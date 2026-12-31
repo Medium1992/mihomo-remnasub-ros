@@ -32,6 +32,15 @@ mkdir -p "$JOBS_DIR" "$STATUS_DIR" "$ERRORS_DIR"
 state_lock() { exec 9>> "$STATE_LOCK"; flock 9; }
 state_unlock() { exec 9>&-; }
 
+# publish FILE — stdin в файл целиком или никак: прежний остаётся, если для нового
+# не хватило места. Запись идёт через cat: awk из busybox и группа команд, у
+# которой удалась последняя, о нехватке места не сообщают.
+publish() {
+  cat > "$1.tmp.$$" && mv "$1.tmp.$$" "$1" && return 0
+  rm -f "$1.tmp.$$"
+  return 1
+}
+
 PERSIST_CHANGED=0
 persist_file_if_changed() {
   persist_candidate="$1"
@@ -368,6 +377,12 @@ forget_profile_files() {
     "$STATUS_DIR/$1.conf" "$STATUS_DIR/$1.version" "$STATUS_DIR/$1.denied" "$STATUS_DIR/$1.attempt"
 }
 
+# Неудача значит, что прежнее задание, если оно было, осталось. Запросы, которые
+# до этого уже что-то сохранили, говорят о ней в конце, см. reply_queued.
+QUEUE_FAILED=0
+QUEUE_FAILED_TEXT='обновление не поставлено в очередь: в памяти контейнера (/dev/shm) нет места'
+reply_queued() { [ "$QUEUE_FAILED" = 0 ] || deny "Сохранено, но $QUEUE_FAILED_TEXT"; }
+
 queue_profile_job() {
   queue_id="$1" queue_action="$2" queue_reason="${3:-web request}"
   valid_profile_id "$queue_id" || return 1
@@ -382,15 +397,12 @@ queue_profile_job() {
   fi
   [ "$queue_existing" != fetch ] || queue_action=fetch
   status_load "$queue_id"
-  queue_tmp="$queue_file.tmp.$$"
   umask 077
   {
     printf 'ACTION=%s\n' "$queue_action"
     printf 'REQUESTED_EPOCH=%s\n' "$(date +%s)"
     printf 'REASON_B64=%s\n' "$(b64 "$queue_reason")"
-  } > "$queue_tmp"
-  mv "$queue_tmp" "$queue_file"
-  status_tmp="$STATUS_DIR/$queue_id.conf.tmp.$$"
+  } | publish "$queue_file" || { QUEUE_FAILED=1; return 1; }
   {
     printf 'STATE=queued\n'
     printf 'STAGE=queued\n'
@@ -402,15 +414,12 @@ queue_profile_job() {
     printf 'BYTES=%s\n' "$S_BYTES"
     printf 'MESSAGE_B64=%s\n' "$(b64 'Задание поставлено в очередь')"
     printf 'VALIDATION_B64=\n'
-  } > "$status_tmp"
-  mv "$status_tmp" "$STATUS_DIR/$queue_id.conf"
+  } | publish "$STATUS_DIR/$queue_id.conf" || true
 }
 
 queue_panel_update() {
-  queue_tmp="$UI_REQUEST.tmp.$$"
   umask 077
-  printf 'REQUESTED_EPOCH=%s\n' "$(date +%s)" > "$queue_tmp"
-  mv "$queue_tmp" "$UI_REQUEST"
+  printf 'REQUESTED_EPOCH=%s\n' "$(date +%s)" | publish "$UI_REQUEST" || { QUEUE_FAILED=1; return 1; }
 }
 
 first_profile_id() {
