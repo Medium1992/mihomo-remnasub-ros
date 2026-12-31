@@ -96,6 +96,38 @@ persist_file_if_changed() {
   PERSIST_CHANGED=1
 }
 
+# Та же блокировка, что в _remna.sh: веб-панель меняет под ней подписки, фоновые
+# циклы — ставят то, что для этих подписок собрали. Держать её можно недолго:
+# через 15 секунд она считается брошенной.
+STATE_LOCK="$RUNTIME_DIR/state.lock"
+state_lock() {
+  lock_spin=0
+  lock_unstamped_since=
+  while ! mkdir "$STATE_LOCK" 2>/dev/null; do
+    lock_spin=$((lock_spin + 1))
+    if [ "$lock_spin" -gt 50 ]; then
+      lock_now=$(date +%s)
+      lock_started=$(cat "$STATE_LOCK/epoch" 2>/dev/null || true)
+      case "$lock_started" in
+        ''|*[!0-9]*)
+          [ -n "$lock_unstamped_since" ] || lock_unstamped_since=$lock_now
+          lock_started=$lock_unstamped_since
+          ;;
+        *) lock_unstamped_since= ;;
+      esac
+      if [ $((lock_now - lock_started)) -gt 15 ]; then
+        rm -rf "$STATE_LOCK"
+        lock_unstamped_since=
+      fi
+      lock_spin=0
+      continue
+    fi
+    sleep 0.1 2>/dev/null || sleep 1
+  done
+  date +%s > "$STATE_LOCK/epoch" 2>/dev/null || true
+}
+state_unlock() { rm -rf "$STATE_LOCK" 2>/dev/null || true; }
+
 # Remove interrupted atomic-write leftovers from older or terminated processes.
 rm -f \
   "$STATE".tmp.* \
@@ -1046,6 +1078,26 @@ decode_provider_text() {
   printf '%s' "$provider_text" | tr -d '\r\n' | head -c 2048
 }
 
+# Один и тот же ключ в YAML пишется по-разному: listeners:, "listeners":,
+# listeners : — и весь документ может стоять с отступом. Здесь ключи верхнего
+# уровня приводятся к виду «ключ:» от начала строки, и дальше их ищут только
+# так. Значения не меняются. Без файла читает stdin.
+plain_top_keys() {
+  awk '
+    NR == 1 { sub(/^\357\273\277/, "") }
+    { sub(/\r$/, "") }
+    !seen && !/^[[:space:]]*(#|$)/ && !/^(---|%)/ { seen = 1; match($0, /^ */); shift = RLENGTH }
+    shift && substr($0, 1, shift) ~ /^ *$/ { $0 = substr($0, shift + 1) }
+    match($0, /^("[A-Za-z0-9_-]+"|\047[A-Za-z0-9_-]+\047|[A-Za-z0-9_-]+)[[:space:]]*:([[:space:]]|$)/) {
+      name = substr($0, 1, RLENGTH)
+      rest = substr($0, RLENGTH + 1)
+      gsub(/["\047:[:space:]]/, "", name)
+      $0 = name ":" (rest == "" ? "" : " " rest)
+    }
+    { print }
+  ' "$@"
+}
+
 # Элементы списка верхнего уровня (proxies, listeners) в одном виде, как бы
 # они ни были записаны: блоком с любым отступом, строкой [{...}, {...}] или
 # вперемешку. Каждый элемент начинается с «  - », остальные его строки сдвинуты
@@ -1221,9 +1273,11 @@ AWK_ITEM_LINE='
 # истёкшую, отключённую или ограниченную по HWID подписку, а в имени прокси
 # пишет причину), общее число прокси и наличие proxy-providers. Пустым список
 # считается, только если он действительно пуст: SOURCE_PROXIES_KNOWN=0 значит,
-# что запись не разобрана, и делать выводы об отзыве по ней нельзя.
+# что запись не разобрана, и делать выводы об отзыве по ней нельзя. То же с
+# провайдерами: SOURCE_HAS_PROVIDERS=0 — их точно нет. Ключ, который мы не
+# прочитали (<<, ?, &якорь, !тег, "\x70roxy..."), мог быть и ими.
 inspect_source_vless_state() {
-  inspect_file="${1:-$SOURCE}"
+  inspect_file="$RUNTIME_DIR/source-plain.$SELF_PID.yaml"
   source_items_file="$RUNTIME_DIR/source-items.$SELF_PID.txt"
   source_state_file="$RUNTIME_DIR/source-vless-state.$SELF_PID.txt"
   source_summary_file="$RUNTIME_DIR/source-summary.$SELF_PID.txt"
@@ -1231,7 +1285,8 @@ inspect_source_vless_state() {
   SOURCE_ZERO_VLESS_ENTRIES=
   SOURCE_PROXY_COUNT=0
   SOURCE_PROXIES_KNOWN=0
-  SOURCE_HAS_PROVIDERS=0
+  SOURCE_HAS_PROVIDERS=1
+  plain_top_keys "${1:-$SOURCE}" > "$inspect_file" || { rm -f "$inspect_file"; return 0; }
   ! section_items "$inspect_file" proxies > "$source_items_file" 2>/dev/null || SOURCE_PROXIES_KNOWN=1
   awk -v summary="$source_summary_file" "$AWK_ITEM_LINE"'
     function flush(compact) {
@@ -1255,6 +1310,7 @@ inspect_source_vless_state() {
     END { flush(); print (total + 0) > summary }
   ' "$source_items_file" > "$source_state_file" 2>/dev/null || SOURCE_PROXIES_KNOWN=0
   if awk '
+    /^["\047?&!*<{[]/ { found = 1; exit }
     /^[^][:space:]#{},[-][^:]*:/ {
       in_providers = 0
       if ($0 !~ /^proxy-providers[[:space:]]*:/) next
@@ -1266,14 +1322,14 @@ inspect_source_vless_state() {
       next
     }
     in_providers && $0 !~ /^[[:space:]]*(#|$)/ { found = 1; exit }
-    END { exit !found }
-  ' "$inspect_file" 2>/dev/null; then SOURCE_HAS_PROVIDERS=1; fi
+    END { exit found }
+  ' "$inspect_file" 2>/dev/null; then SOURCE_HAS_PROVIDERS=0; fi
   SOURCE_ZERO_VLESS_COUNT=$(wc -l < "$source_state_file" | tr -d ' ')
   case "$SOURCE_ZERO_VLESS_COUNT" in ''|*[!0-9]*) SOURCE_ZERO_VLESS_COUNT=0 ;; esac
   SOURCE_ZERO_VLESS_ENTRIES=$(head -n 100 "$source_state_file")
   read -r SOURCE_PROXY_COUNT < "$source_summary_file" 2>/dev/null || SOURCE_PROXIES_KNOWN=0
   valid_number "$SOURCE_PROXY_COUNT" || SOURCE_PROXY_COUNT=0
-  rm -f "$source_items_file" "$source_state_file" "$source_summary_file"
+  rm -f "$inspect_file" "$source_items_file" "$source_state_file" "$source_summary_file"
 }
 
 write_source_meta() {
@@ -1402,6 +1458,48 @@ decrypt_source_file() {
   return 0
 }
 
+# Загрузка и проверка длятся до нескольких минут, а подписку за это время могут
+# восстановить из копии, удалить или дать ей другой адрес. Поэтому всё, что
+# задание пишет о подписке, оно пишет между claim_job и release_job: claim_job
+# берёт блокировку и сверяет, что подписка всё та же. Если нет, задание
+# бросается целиком (JOB_LOST=1), вместе с отказами и ошибками. Блокировку
+# нельзя держать во время загрузки, mihomo -t и перезагрузки ядра.
+# profiles.rev меняет remna-backup перед заменой подписок.
+PROFILES_REV_FILE="$RUNTIME_DIR/profiles.rev"
+JOB_ID= JOB_REV= JOB_REQUEST= JOB_HELD=0 JOB_LOST=0
+read_profiles_rev() {
+  PROFILES_REV=
+  [ ! -f "$PROFILES_REV_FILE" ] || read -r PROFILES_REV < "$PROFILES_REV_FILE" || true
+}
+
+# Всё, от чего зависит ответ провайдера. Состояние и профиль загружены.
+job_request() {
+  printf '%s|%s|%s|%s' "$SUB_URL_B64" "$(effective_request_headers)" "$SUB_INSECURE_TLS" "$SUB_AGE_KEY_B64" |
+    { sha256sum 2>/dev/null || openssl dgst -sha256 -r 2>/dev/null; } | cut -c1-16
+}
+
+claim_job() {
+  [ "$JOB_LOST" = 0 ] || return 1
+  [ "$JOB_HELD" = 0 ] || return 0
+  state_lock
+  JOB_HELD=1
+  read_profiles_rev
+  if [ "$PROFILES_REV" = "$JOB_REV" ] && [ -f "$PROFILE" ]; then
+    [ -n "$JOB_REQUEST" ] || return 0
+    # В подшелле: переменные задания должны остаться прежними.
+    [ "$(load_state; set_profile_context "$JOB_ID" && load_profile && job_request)" != "$JOB_REQUEST" ] || return 0
+  fi
+  release_job
+  JOB_LOST=1
+  return 1
+}
+
+release_job() {
+  [ "$JOB_HELD" = 1 ] || return 0
+  JOB_HELD=0
+  state_unlock
+}
+
 fetch_source() {
   FETCH_HTTP_CODE=
   FETCH_HTTP_LINE=
@@ -1455,6 +1553,7 @@ EOF
   FETCH_HTTP_LINE=$(response_status_line "$response_log")
   FETCH_HTTP_TRACE=$(response_status_trace "$response_log")
   FETCH_HTTP_CODE=$(response_status_code "$FETCH_HTTP_LINE")
+  claim_job || { rm -f "$tmp" "$response_log" "$response_headers"; return 1; }
   fetch_denied_file="$STATUS_DIR/$ACTIVE_PROFILE_ID.denied"
   # Отказы считаются для одного и того же запроса: другой URL или другие
   # заголовки начинают счёт заново.
@@ -1499,6 +1598,7 @@ EOF
     return 1
   fi
   rm -f "$fetch_denied_file"
+  release_job
   normalize_response_headers "$response_log" "$response_headers"
   rm -f "$response_log"
   [ -s "$tmp" ] || { rm -f "$tmp" "$response_headers"; FETCH_ERROR="Subscription response is empty"; return 1; }
@@ -1513,6 +1613,7 @@ EOF
   FETCH_BYTES=$(wc -c < "$tmp")
   FETCH_SHA256=$({ sha256sum "$tmp" 2>/dev/null || openssl dgst -sha256 -r "$tmp" 2>/dev/null; } | cut -c1-16)
   inspect_source_vless_state "$tmp"
+  claim_job || { rm -f "$tmp" "$response_headers"; return 1; }
   # Ответ 200, но провайдер подписку ограничил: явные заголовки HWID-политики
   # Remnawave, одни заглушки VLESS с нулевым UUID (истёкшая или отключённая
   # подписка) или конфиг без единого прокси. Старые credentials в этом случае
@@ -2090,7 +2191,7 @@ find_port_conflict() {
 # ошибок, метаданных и версии рабочего конфига профиля.
 build_fail() {
   BUILD_ERROR="$1"
-  if [ "${BUILD_DRY_RUN:-0}" != 1 ]; then
+  if [ "${BUILD_DRY_RUN:-0}" != 1 ] && claim_job; then
     {
       printf '%s\n' "$BUILD_ERROR"
       [ -z "${2:-}" ] || printf '%s\n' "$2"
@@ -2101,15 +2202,17 @@ build_fail() {
   return 1
 }
 
-# Собирает и ставит рабочий конфиг из файла $1.
+# Собирает и ставит рабочий конфиг из файла $1. Возвращается с блокировкой
+# задания, см. claim_job; проверка из веб-панели её не берёт.
 build_final_config() {
+  release_job
   build_source="$1"
   BUILD_VALIDATION=
   BUILD_ERROR=
   BUILD_UNCHANGED=0
   [ -s "$build_source" ] || {
     BUILD_ERROR="No downloaded subscription"
-    [ "${BUILD_DRY_RUN:-0}" = 1 ] || printf '%s\n' "$BUILD_ERROR" > "$ERROR_FILE"
+    [ "${BUILD_DRY_RUN:-0}" = 1 ] || ! claim_job || printf '%s\n' "$BUILD_ERROR" > "$ERROR_FILE"
     return 1
   }
   build_prefix="$RUNTIME_DIR/build.$ACTIVE_PROFILE_ID.$SELF_PID"
@@ -2129,16 +2232,18 @@ build_final_config() {
   : > "$managed_overlay"
   : > "$local_override"
   if [ "$LOCAL_OVERRIDE_ENABLED" = 1 ]; then
-    b64_decode_file "$LOCAL_OVERRIDE_B64" > "$local_override"
+    b64_decode_file "$LOCAL_OVERRIDE_B64" | plain_top_keys > "$local_override"
   fi
   : > "$global_override"
-  b64_decode_file "$GLOBAL_OVERRIDE_B64" > "$global_override"
+  b64_decode_file "$GLOBAL_OVERRIDE_B64" | plain_top_keys > "$global_override"
+  plain_source="$build_prefix.source.yaml"
+  plain_top_keys "$build_source" > "$plain_source" || { build_fail "Не хватило места для сборки конфигурации"; return 1; }
   write_controller_overlay > "$controller_overlay" || { build_fail "Mihomo controller settings are invalid"; return 1; }
   write_managed_overlay > "$managed_overlay"
   # Глобальный оверрайд накладывается первым, локальный поверх него: у
   # профиля должна быть возможность отменить общее правило.
   global_config="$build_prefix.global.yaml"
-  apply_top_level_override "$build_source" "$global_config" "$global_override" || { build_fail "Общий YAML: $ATLO_ERROR"; return 1; }
+  apply_top_level_override "$plain_source" "$global_config" "$global_override" || { build_fail "Общий YAML: $ATLO_ERROR"; return 1; }
   apply_top_level_override "$global_config" "$local_config" "$local_override" || { build_fail "Локальный YAML: $ATLO_ERROR"; return 1; }
   apply_top_level_override "$local_config" "$managed_config" "$managed_overlay"
   overlay_rc=0
@@ -2186,6 +2291,7 @@ build_final_config() {
     build_fail "Проверенную конфигурацию не удалось сохранить"
     return 1
   }
+  claim_job || { rm -f "$build_prefix".*; return 1; }
   # Конфиг, который уже не запустился и был откачен, повторно не ставится:
   # иначе каждое плановое обновление снова роняло бы ядро.
   if [ -s "$FINAL_FAILED" ] && cmp -s "$candidate" "$FINAL_FAILED"; then
@@ -2221,9 +2327,18 @@ store_accepted_source() {
   if [ -s "$SOURCE" ]; then
     cp "$SOURCE" "$SOURCE_PREVIOUS" 2>/dev/null || rm -f "$SOURCE_PREVIOUS"
   fi
+  # Запись на накопитель бывает долгой, под блокировкой только замена. Конфиг
+  # из этого ответа уже стоит, поэтому новый адрес подписки ей не помеха.
+  JOB_REQUEST=
+  release_job
   store_tmp="$SOURCE.tmp.$SELF_PID"
+  store_copied=0
   if cp "$RECEIVED" "$store_tmp" && cmp -s "$RECEIVED" "$store_tmp"; then
     chmod 600 "$store_tmp" 2>/dev/null || true
+    store_copied=1
+  fi
+  claim_job || { rm -f "$store_tmp"; return 1; }
+  if [ "$store_copied" = 1 ]; then
     if mv "$store_tmp" "$SOURCE"; then
       rm -f "$RECEIVED"
       return 0
@@ -2244,12 +2359,13 @@ build_profile_config() {
   fi
   if build_final_config "$RECEIVED"; then
     if ! store_accepted_source; then
+      [ "$JOB_LOST" = 0 ] || return 1
       event_log ERROR "$ACTIVE_PROFILE_ID" "the accepted response could not be saved to storage; after a restart the previous one will be used"
       printf '%s\n' "Подписка применена, но не сохранилась на накопитель: после перезапуска контейнера будет использована прежняя" > "$ERROR_FILE"
     fi
     return 0
   fi
-  [ -s "$SOURCE" ] && ! final_is_current || return 1
+  [ "$JOB_LOST" = 0 ] && [ -s "$SOURCE" ] && ! final_is_current || return 1
   rejected_error=$BUILD_ERROR rejected_validation=$BUILD_VALIDATION
   if build_final_config "$SOURCE"; then
     event_log INFO "$ACTIVE_PROFILE_ID" "current settings applied to the last accepted response"
@@ -2459,11 +2575,30 @@ apply_active_config() {
 }
 
 process_profile_job() {
+  JOB_ID="$1" JOB_REQUEST= JOB_HELD=0 JOB_LOST=0
+  run_profile_job "$1" "$2"
+  release_job
+  [ "$JOB_LOST" = 1 ] || return 0
+  event_log INFO "$JOB_ID" "the subscription was changed while the job was running; its result is dropped"
+  [ ! -f "$JOBS_DIR/$JOB_ID.request" ] || return 0
+  conf_get "$PROFILE" SUB_URL_B64 || true
+  if [ -z "$CONF_VALUE" ] || ! queue_profile_job_runtime "$JOB_ID" fetch "subscription changed"; then
+    rm -f "$STATUS_DIR/$JOB_ID.conf"
+  fi
+}
+
+run_profile_job() {
   job_id="$1" job_action="$2"
   job_started=$(date +%s)
+  # Под блокировкой, чтобы версия и сам профиль были от одного набора.
+  state_lock
+  read_profiles_rev
+  JOB_REV=$PROFILES_REV
   load_state
-  set_profile_context "$job_id" || return 0
+  set_profile_context "$job_id" || { state_unlock; return 0; }
   load_profile
+  state_unlock
+  [ "$job_action" != fetch ] || JOB_REQUEST=$(job_request)
   current_http=$(profile_meta_value http_status)
   current_http_line=$(b64_decode_file "$(profile_meta_value http_status_line_b64)")
   current_bytes=$(profile_meta_value bytes)
@@ -2474,6 +2609,7 @@ process_profile_job() {
     event_log INFO "$job_id" "subscription download started"
     fetch_rc=0
     fetch_source || fetch_rc=$?
+    claim_job || return 0
     job_finished=$(date +%s)
     # Время попытки хранится отдельно от статуса: следом может пройти
     # пересборка, и без него таймер повторял бы неудачную загрузку сразу.
@@ -2520,7 +2656,10 @@ process_profile_job() {
     event_log INFO "$job_id" "configuration rebuild started"
   fi
 
-  if build_profile_config; then
+  build_rc=0
+  build_profile_config || build_rc=$?
+  claim_job || return 0
+  if [ "$build_rc" = 0 ]; then
     job_finished=$(date +%s)
     write_profile_status "$job_id" ready ready "$job_action" "$job_started" "$job_finished" "$current_http" "$current_http_line" "$current_bytes" "Configuration accepted by Mihomo" "$BUILD_VALIDATION"
     if [ "${BUILD_UNCHANGED:-0}" = 1 ]; then
@@ -2528,12 +2667,14 @@ process_profile_job() {
     else
       event_log INFO "$job_id" "configuration accepted and installed"
     fi
+    release_job
     apply_active_config "$job_id"
   else
     job_finished=$(date +%s)
     job_message="$BUILD_ERROR"
     [ -n "$job_message" ] || job_message="Configuration validation failed"
     write_profile_status "$job_id" error validation "$job_action" "$job_started" "$job_finished" "$current_http" "$current_http_line" "$current_bytes" "$job_message" "$BUILD_VALIDATION"
+    release_job
     if [ -s "$FINAL" ]; then
       event_log ERROR "$job_id" "$job_message; previous working configuration was kept"
       # Выбрана другая подписка или применились новые настройки: ядро
@@ -2600,9 +2741,11 @@ subscription_worker() {
       process_profile_job "$job_id" "$job_action"
       # Профиль могли удалить, пока шла загрузка: всё, что задание успело
       # записать, иначе осталось бы на флешке сиротами.
-      if [ ! -f "$PROFILES_DIR/$job_id.conf" ]; then
-        forget_profile_files "$job_id"
-      fi
+      # Под блокировкой: при восстановлении копии каталог подписок на миг
+      # пропадает целиком.
+      state_lock
+      [ -f "$PROFILES_DIR/$job_id.conf" ] || forget_profile_files "$job_id"
+      state_unlock
     done
     [ "$job_found" = 1 ] && sleep 1 || sleep 2
   done
@@ -2914,9 +3057,15 @@ supervisor() {
     fi
     core_reason=$(core_exit_reason)
     event_log ERROR "$active_id" "Mihomo exited with code $rc${core_reason:+: $core_reason}"
-    if [ "$CORE_FAST_FAILS" -ge 3 ] && rollback_final_config "$core_reason"; then
-      CORE_FAST_FAILS=0
-      continue
+    if [ "$CORE_FAST_FAILS" -ge 3 ]; then
+      state_lock
+      core_rolled_back=0
+      ! rollback_final_config "$core_reason" || core_rolled_back=1
+      state_unlock
+      if [ "$core_rolled_back" = 1 ]; then
+        CORE_FAST_FAILS=0
+        continue
+      fi
     fi
     # Повторы реже с каждым быстрым падением подряд: 5, 10, 20, 40, 60 секунд.
     core_delay=5

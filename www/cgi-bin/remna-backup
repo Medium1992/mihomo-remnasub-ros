@@ -170,6 +170,9 @@ done
   restore_fail 'Не удалось записать настройки на накопитель, ничего не изменено'
 chmod 600 "$state_new" 2>/dev/null || true
 
+# Задание, которое прямо сейчас качает или собирает прежнюю подписку, увидит
+# новую версию и бросит результат, см. claim_job в entrypoint.sh.
+printf '%s.%s\n' "$(date +%s)" "$$" > "$RUNTIME_DIR/profiles.rev" || restore_fail 'Не хватило памяти, ничего не изменено'
 mv "$PROFILES_DIR" "$profiles_old" || restore_fail 'Не удалось заменить подписки, ничего не изменено'
 if ! mv "$profiles_new" "$PROFILES_DIR"; then
   mv "$profiles_old" "$PROFILES_DIR"
