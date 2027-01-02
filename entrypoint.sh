@@ -2017,8 +2017,8 @@ prepare_external_ui() {
   rm -f "$archive"
 
   ui_index=$(find "$stage" -type f -name index.html 2>/dev/null | head -n 1)
-  [ -n "$ui_index" ] || {
-    PANEL_ERROR="Panel archive does not contain index.html"
+  [ -s "$ui_index" ] || {
+    PANEL_ERROR="Panel archive does not contain index.html or it is empty"
     log "external UI archive does not contain index.html"
     rm -rf "$stage"
     return 1
