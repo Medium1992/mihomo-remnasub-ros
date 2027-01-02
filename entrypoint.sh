@@ -1951,12 +1951,22 @@ EOF
 }
 
 # Незаконченная установка панели: прежняя возвращается, если новая не встала.
+# Копия удаляется, только когда на месте стоит рабочая панель; если вернуть не
+# вышло, она остаётся до следующей попытки.
 clean_ui_stage() {
+  rm -rf "${MIHOMO_DIR:?}"/.ui-stage.*
   for ui_left in "${MIHOMO_DIR:?}"/.ui-previous.*; do
     [ -d "$ui_left" ] || continue
-    [ -e "$UI_DIR" ] || mv "$ui_left" "$UI_DIR"
+    if [ ! -s "$UI_DIR/index.html" ] && [ -s "$ui_left/index.html" ]; then
+      if rm -rf "${UI_DIR:?}" && mv "$ui_left" "$UI_DIR"; then
+        event_log INFO panel "previous external UI restored"
+      else
+        event_log ERROR panel "previous external UI could not be restored; its copy is kept in $ui_left"
+      fi
+      continue
+    fi
+    rm -rf "$ui_left"
   done
-  rm -rf "${MIHOMO_DIR:?}"/.ui-previous.* "${MIHOMO_DIR:?}"/.ui-stage.*
 }
 
 prepare_external_ui() {
@@ -1973,7 +1983,7 @@ prepare_external_ui() {
   stage="$MIHOMO_DIR/.ui-stage.$SELF_PID"
   previous="$MIHOMO_DIR/.ui-previous.$SELF_PID"
   rm -f "$archive" "$panel_response"
-  rm -rf "$stage" "$previous"
+  clean_ui_stage
   mkdir -p "$stage"
 
   log "downloading external UI"
@@ -2021,11 +2031,14 @@ prepare_external_ui() {
     return 1
   fi
 
-  [ ! -e "$UI_DIR" ] || mv "$UI_DIR" "$previous"
+  if [ -e "$UI_DIR" ] && ! mv "$UI_DIR" "$previous"; then
+    PANEL_ERROR="Previous panel files could not be moved"
+    rm -rf "$stage"
+    return 1
+  fi
   if ! mv "$ui_root" "$UI_DIR"; then
     PANEL_ERROR="Panel files could not be installed"
-    [ ! -e "$previous" ] || mv "$previous" "$UI_DIR"
-    rm -rf "$stage"
+    clean_ui_stage
     return 1
   fi
   rm -rf "$stage" "$previous"
@@ -2801,13 +2814,14 @@ requeue_interrupted_jobs() {
 
 subscription_worker() {
   start_loop subscription
-  for stalled_check in "$CHECKS_DIR"/c-*.result; do
-    conf_get "$stalled_check" STATE && [ "$CONF_VALUE" = running ] || continue
-    write_check_result "$stalled_check" error "Проверка прервана, запустите её ещё раз" || true
-  done
   requeue_interrupted_jobs
   while :; do
     job_found=0
+    # Проверку ведёт этот же цикл, поэтому «идёт» здесь — след прерванной.
+    for stalled_check in "$CHECKS_DIR"/c-*.result; do
+      conf_get "$stalled_check" STATE && [ "$CONF_VALUE" = running ] || continue
+      write_check_result "$stalled_check" error "Проверка прервана, запустите её ещё раз" 2>/dev/null || true
+    done
     for check_request in "$CHECKS_DIR"/c-*.request; do
       [ -f "$check_request" ] || continue
       job_found=1
